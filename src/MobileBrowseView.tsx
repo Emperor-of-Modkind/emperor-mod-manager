@@ -3,7 +3,9 @@ import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
   faArrowLeft,
   faCloudArrowDown,
+  faLayerGroup,
   faMagnifyingGlass,
+  faPuzzlePiece,
   faThumbsUp,
 } from "@fortawesome/free-solid-svg-icons";
 
@@ -24,6 +26,8 @@ import type {
   ModFileInfo,
   ModioFileInfo,
   RemoteDownloadRequest,
+  RmModDetail,
+  SteamWorkshopCollectionDetail,
   TsPackageDetail,
 } from "./types";
 
@@ -36,6 +40,7 @@ type SelectedModDetail = {
   files?: ModFileInfo[];
   modioFiles?: ModioFileInfo[];
   tsDetail?: TsPackageDetail | null;
+  rmDetail?: RmModDetail | null;
   loading: boolean;
   error: string | null;
 };
@@ -291,6 +296,17 @@ export function MobileBrowseView({
           loading: false,
           error: null,
         });
+      } else if (hit.source === "raftmodding" && hit.raftmodding_mod_id) {
+        const rmDetail = await api.mobileCatalogRpc<RmModDetail>("get_raftmodding_mod", {
+          slug: hit.raftmodding_mod_id,
+        });
+        setSelectedMod({
+          hit,
+          description: rmDetail?.description || hit.summary,
+          rmDetail,
+          loading: false,
+          error: null,
+        });
       } else {
         setSelectedMod({ hit, description: hit.summary, loading: false, error: null });
       }
@@ -308,7 +324,37 @@ export function MobileBrowseView({
     setSelectedCol({ hit, loading: true, error: null });
     onPushBack?.(() => setSelectedCol(null));
     try {
-      if (hit.source === "nexus" && hit.slug) {
+      if (hit.source === "steam") {
+        const colId = hit.steam_collection_id ?? (Number(hit.slug) || null);
+        if (colId) {
+          const detail = await api.mobileCatalogRpc<SteamWorkshopCollectionDetail>(
+            "get_steam_workshop_collection",
+            { collection_id: colId },
+          );
+          setSelectedCol({
+            hit: {
+              ...hit,
+              mod_count: detail.items.length,
+              summary: detail.collection.short_description ?? hit.summary,
+            },
+            detail: {
+              slug: hit.slug,
+              name: detail.collection.title || hit.name,
+              summary: detail.collection.short_description,
+              description: detail.collection.description,
+              endorsements: detail.collection.favorited,
+              total_downloads: detail.collection.subscriptions,
+              domain_name: null,
+              revision_number: null,
+              tile_image_url: detail.collection.preview_url,
+            },
+            loading: false,
+            error: null,
+          });
+        } else {
+          setSelectedCol({ hit, detail: null, loading: false, error: null });
+        }
+      } else if (hit.source === "nexus" && hit.slug) {
         const detail = await api.mobileCatalogRpc<CollectionDetail>("get_collection", {
           slug: hit.slug,
           domain: hit.domain_name,
@@ -382,11 +428,67 @@ export function MobileBrowseView({
     }
   };
 
+  const installSteamMod = async (hit: CatalogHit) => {
+    if (!activeGame || hit.steam_published_file_id == null) return;
+    const appId = hit.steam_app_id ?? activeGame.steam_workshop_app_id;
+    if (!appId) return;
+    setInstallingId(`steam:${hit.steam_published_file_id}`);
+    try {
+      await onQueueDownload(
+        {
+          kind: "steam_mod",
+          game_id: activeGame.id,
+          app_id: appId,
+          published_file_id: hit.steam_published_file_id,
+        },
+        hit.name,
+      );
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const installRaftmoddingMod = async (hit: CatalogHit, versionId?: number | null) => {
+    if (!activeGame || !hit.raftmodding_mod_id) return;
+    setInstallingId(`raftmodding:${versionId ?? "latest"}`);
+    try {
+      await onQueueDownload(
+        {
+          kind: "raftmodding_mod",
+          game_id: activeGame.id,
+          mod_slug: hit.raftmodding_mod_id,
+          version_id: versionId ?? null,
+          name: hit.name,
+        },
+        hit.name,
+      );
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
   const installCollection = async (hit: CollectionHit, revision?: number | null) => {
     if (!activeGame) return;
     setInstallingId(`col:${hit.slug}`);
     try {
-      if (hit.source === "thunderstore" && hit.community && hit.namespace && hit.package_name) {
+      if (hit.source === "steam" && hit.steam_collection_id != null) {
+        const appId = hit.steam_app_id ?? activeGame.steam_workshop_app_id;
+        if (!appId) return;
+        await onQueueDownload(
+          {
+            kind: "steam_collection",
+            game_id: activeGame.id,
+            app_id: appId,
+            collection_id: hit.steam_collection_id,
+          },
+          hit.name,
+        );
+      } else if (
+        hit.source === "thunderstore" &&
+        hit.community &&
+        hit.namespace &&
+        hit.package_name
+      ) {
         await onQueueDownload(
           {
             kind: "thunderstore_mod",
@@ -476,6 +578,30 @@ export function MobileBrowseView({
             >
               <FontAwesomeIcon icon={faCloudArrowDown} />{" "}
               {installingId ? "Queueing…" : "Install on PC"}
+            </button>
+          </div>
+        ) : hit.source === "steam" ? (
+          <div className="mobile-detail-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={!online || installingId !== null}
+              onClick={() => void installSteamMod(hit)}
+            >
+              <FontAwesomeIcon icon={faCloudArrowDown} />{" "}
+              {installingId ? "Queueing…" : "Install on PC"}
+            </button>
+          </div>
+        ) : hit.source === "raftmodding" ? (
+          <div className="mobile-detail-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={!online || installingId !== null}
+              onClick={() => void installRaftmoddingMod(hit)}
+            >
+              <FontAwesomeIcon icon={faCloudArrowDown} />{" "}
+              {installingId ? "Queueing…" : "Install Latest on PC"}
             </button>
           </div>
         ) : hit.source === "modio" ? (
@@ -614,14 +740,14 @@ export function MobileBrowseView({
             active={mode === "mods"}
             onClick={() => setMode("mods")}
           >
-            Mods
+            <FontAwesomeIcon icon={faPuzzlePiece} /> Mods
           </SegmentTab>
           <SegmentTab
             layoutId="mobile-browse-mode"
             active={mode === "collections"}
             onClick={() => setMode("collections")}
           >
-            Collections
+            <FontAwesomeIcon icon={faLayerGroup} /> Collections
           </SegmentTab>
         </Segment>
       </div>
@@ -649,7 +775,7 @@ export function MobileBrowseView({
 
       <div className="mobile-filter-row">
         <div className="mobile-chip-group">
-          {(["all", "nexus", "thunderstore", "modio"] as SourceFilter[]).map((src) => (
+          {(["all", "nexus", "thunderstore", "modio", "steam", "raftmodding"] as SourceFilter[]).map((src) => (
             <button
               key={src}
               type="button"
@@ -662,7 +788,11 @@ export function MobileBrowseView({
                   ? "Nexus"
                   : src === "thunderstore"
                     ? "Thunderstore"
-                    : "mod.io"}
+                    : src === "modio"
+                      ? "mod.io"
+                      : src === "steam"
+                        ? "Steam"
+                        : "RaftModding"}
             </button>
           ))}
         </div>

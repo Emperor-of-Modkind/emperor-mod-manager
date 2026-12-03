@@ -3,12 +3,13 @@ import type { CatalogHit, CollectionHit } from "./types";
 export type AppTab =
   | "setup"
   | "library"
-  | "collections"
   | "friends"
   | "browse"
   | "downloads"
   | "tools"
   | "settings";
+
+export type LibraryTab = "games" | "collections";
 
 export type DetailTab = "info" | "files";
 
@@ -18,6 +19,7 @@ export type BrowseDetailRef =
 
 export type NavEntry = {
   tab: AppTab;
+  libraryTab?: LibraryTab;
   browseReturnTab: AppTab | null;
   browseDetail: BrowseDetailRef | null;
   libraryDetail: { gameId: string } | null;

@@ -23,6 +23,9 @@ pub struct MobileAppState {
 #[cfg(target_os = "android")]
 pub struct AndroidThemeHandle(pub tauri::plugin::PluginHandle<tauri::Wry>);
 
+#[cfg(target_os = "android")]
+pub struct AndroidQrScannerHandle(pub Arc<tauri::plugin::PluginHandle<tauri::Wry>>);
+
 #[tauri::command]
 pub fn get_mobile_system_palette(app: AppHandle) -> Option<serde_json::Value> {
     #[cfg(target_os = "android")]
@@ -61,6 +64,41 @@ pub async fn discover_lan_desktops() -> Result<Vec<DiscoveredDesktop>, String> {
     lan_discovery::discover_lan_desktops(Duration::from_millis(1800))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn scan_pairing_qr(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let handle = app
+            .try_state::<AndroidQrScannerHandle>()
+            .ok_or_else(|| "QR scanner plugin is unavailable on this device".to_string())?
+            .0
+            .clone();
+        let val: serde_json::Value = tokio::task::spawn_blocking(move || {
+            handle.run_mobile_plugin("scanQr", ())
+        })
+        .await
+        .map_err(|e| format!("QR scanner task failed: {e}"))?
+        .map_err(|e| format!("QR scanner failed: {e}"))?;
+
+        if val.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(None);
+        }
+        let content = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Ok(content)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("QR scanning is only supported on Android devices".to_string())
+    }
 }
 
 #[tauri::command]

@@ -15,7 +15,9 @@ export type EmperorOpenMod =
       namespace: string;
       package_name: string;
     }
-  | { source: "modio"; game_id: number; mod_id: number };
+  | { source: "modio"; game_id: number; mod_id: number }
+  | { source: "steam"; app_id: number; published_file_id: number }
+  | { source: "raftmodding"; mod_id: string };
 
 function blankHit(source: CatalogSource, id: string): CatalogHit {
   return {
@@ -65,6 +67,17 @@ export function modDeepLinkFromHit(hit: CatalogHit): string | null {
     if (gameId == null || gameId <= 0 || modId == null || modId <= 0) return null;
     return `emperor://mod/modio/${gameId}/${modId}`;
   }
+  if (hit.source === "steam") {
+    const appId = hit.steam_app_id;
+    const pubId = hit.steam_published_file_id;
+    if (appId == null || appId <= 0 || pubId == null || pubId <= 0) return null;
+    return `emperor://mod/steam/${appId}/${pubId}`;
+  }
+  if (hit.source === "raftmodding") {
+    const slug = hit.raftmodding_mod_id?.trim();
+    if (!slug) return null;
+    return `emperor://mod/raftmodding/${encodeURIComponent(slug)}`;
+  }
   return null;
 }
 
@@ -103,6 +116,22 @@ export function catalogHitFromModDeepLink(payload: EmperorOpenMod): CatalogHit {
       full_name: `${payload.namespace}-${payload.package_name}`,
     };
   }
+  if (payload.source === "steam") {
+    return {
+      ...blankHit("steam", `steam:${payload.app_id}:${payload.published_file_id}`),
+      name: `Workshop Item ${payload.published_file_id}`,
+      steam_app_id: payload.app_id,
+      steam_published_file_id: payload.published_file_id,
+    };
+  }
+  if (payload.source === "raftmodding") {
+    return {
+      ...blankHit("raftmodding", `raftmodding:${payload.mod_id}`),
+      name: payload.mod_id,
+      raftmodding_mod_id: payload.mod_id,
+      profile_url: `https://www.raftmodding.com/mods/${encodeURIComponent(payload.mod_id)}`,
+    };
+  }
   return {
     ...blankHit("modio", `modio:${payload.game_id}:${payload.mod_id}`),
     name: `Mod ${payload.mod_id}`,
@@ -129,6 +158,18 @@ export function managedGameForModDeepLink(
         (g) => g.thunderstore_community?.toLowerCase() === community,
       ) ?? null
     );
+  }
+  if (payload.source === "steam") {
+    return (
+      managed.find(
+        (g) =>
+          g.steam_workshop_app_id != null &&
+          g.steam_workshop_app_id === payload.app_id,
+      ) ?? null
+    );
+  }
+  if (payload.source === "raftmodding") {
+    return managed.find((g) => Boolean(g.raftmodding_enabled)) ?? null;
   }
   return (
     managed.find((g) => g.modio_game_id != null && g.modio_game_id === payload.game_id) ??
@@ -179,6 +220,26 @@ function parseModSegments(parts: string[]): EmperorOpenMod | null {
       return null;
     }
     return { source: "modio", game_id: gameId, mod_id: modId };
+  }
+  if (kind === "steam") {
+    if (parts.length !== 3) return null;
+    const appId = Number(parts[1]);
+    const pubId = Number(parts[2]);
+    if (
+      !Number.isInteger(appId) ||
+      appId <= 0 ||
+      !Number.isInteger(pubId) ||
+      pubId <= 0
+    ) {
+      return null;
+    }
+    return { source: "steam", app_id: appId, published_file_id: pubId };
+  }
+  if (kind === "raftmodding") {
+    if (parts.length !== 2) return null;
+    const modId = safeDecodeSegment(parts[1] ?? "")?.trim();
+    if (!modId) return null;
+    return { source: "raftmodding", mod_id: modId };
   }
   return null;
 }

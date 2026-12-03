@@ -68,6 +68,31 @@ describe("catalogCoverRequests", () => {
         id: "silver",
         nexus_domain: "silverpines",
         modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
+        icon_path: null,
+      },
+    ]);
+  });
+
+  it("requests a poster from a suggestion-only Steam Workshop App ID", () => {
+    const requests = catalogCoverRequests(
+      [detected({ id: "rimworld", title: "RimWorld" })],
+      [],
+      {
+        rimworld: suggestion({
+          steam_workshop_app_id: 294100,
+          steam_workshop_name: "RimWorld",
+        }),
+      },
+    );
+    expect(requests).toEqual([
+      {
+        id: "rimworld",
+        nexus_domain: null,
+        modio_game_id: null,
+        steam_workshop_app_id: 294100,
+        raftmodding_enabled: false,
         icon_path: null,
       },
     ]);
@@ -111,12 +136,16 @@ describe("catalogCoverRequests", () => {
         id: "icon",
         nexus_domain: "valormortis",
         modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
         icon_path: "/library/icon.png",
       },
       {
         id: "deferred",
         nexus_domain: null,
         modio_game_id: 42,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
         icon_path: null,
       },
     ]);
@@ -129,6 +158,27 @@ describe("catalogCoverRequests", () => {
       { game: suggestion({ nexus_domain: "suggested" }) },
     );
     expect(requests[0]?.nexus_domain).toBe("stored");
+  });
+
+  it("requests a poster from raftmodding_enabled even without Nexus/mod.io/Steam IDs", () => {
+    const requests = catalogCoverRequests(
+      [detected({ id: "raft", title: "Raft" })],
+      [],
+      {
+        raft: suggestion({ raftmodding_enabled: true }),
+      },
+    );
+    expect(requests).toEqual([
+      {
+        id: "raft",
+        nexus_domain: null,
+        modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: true,
+        icon_path: null,
+      },
+    ]);
+    expect(catalogCoverRequestKey(requests[0]!)).toBe("raft::::1");
   });
 });
 
@@ -183,12 +233,16 @@ describe("collectionCatalogCoverRequests", () => {
         id: `${COLLECTION_COVER_PREFIX}nexus:cyberpunk2077`,
         nexus_domain: "cyberpunk2077",
         modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
         icon_path: null,
       },
       {
         id: `${COLLECTION_COVER_PREFIX}modio:42`,
         nexus_domain: null,
         modio_game_id: 42,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
         icon_path: null,
       },
     ]);
@@ -214,6 +268,8 @@ describe("collectionCatalogCoverRequests", () => {
         id: `${COLLECTION_COVER_PREFIX}plugin:skyrimse`,
         nexus_domain: "skyrimspecialedition",
         modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
         icon_path: null,
       },
     ]);
@@ -261,6 +317,32 @@ describe("collectionCatalogCoverRequests", () => {
         id: `${COLLECTION_COVER_PREFIX}only-icon`,
         nexus_domain: "cyberpunk2077",
         modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
+        icon_path: null,
+      },
+    ]);
+  });
+
+  it("requests posters for RaftModding-only collection groups", () => {
+    const groups = [
+      collectionGroup({
+        key: "raftmodding:raft",
+        collections: [
+          {
+            ...collectionGroup({ key: "raftmodding:raft" }).collections[0]!,
+            game: { raftmodding_enabled: true },
+          },
+        ],
+      }),
+    ];
+    expect(collectionCatalogCoverRequests(groups, [])).toEqual([
+      {
+        id: `${COLLECTION_COVER_PREFIX}raftmodding:raft`,
+        nexus_domain: null,
+        modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: true,
         icon_path: null,
       },
     ]);
@@ -391,8 +473,9 @@ describe("mergeCollectionCatalogCovers & mergeCollectionCatalogTitles", () => {
         id: `${COLLECTION_COVER_PREFIX}nexus:stardewvalley`,
         nexus_domain: "stardewvalley",
         modio_game_id: null,
+        steam_workshop_app_id: 413150,
         icon_path: null,
       }),
-    ).toBe(`${COLLECTION_COVER_PREFIX}nexus:stardewvalley:stardewvalley:`);
+    ).toBe(`${COLLECTION_COVER_PREFIX}nexus:stardewvalley:stardewvalley::413150:`);
   });
 });

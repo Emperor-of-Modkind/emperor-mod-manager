@@ -105,10 +105,26 @@ pub fn should_auto_install_smapi(
     needs
 }
 
-fn build_status(install_path: &Path, latest_version: Option<&str>) -> PluginToolStatus {
-    let installed = smapi_present(install_path);
+fn build_status(
+    paths: &Paths,
+    game_id: &str,
+    install_path: &Path,
+    latest_version: Option<&str>,
+) -> PluginToolStatus {
+    let on_disk = smapi_present(install_path);
+    let staged = crate::mods::find_staged_file_backed_plugin_tool(paths, game_id, TOOL_SMAPI);
+    let installed = on_disk || staged.is_some();
     let state = load_state(install_path);
-    let installed_version = if installed { state.version.clone() } else { None };
+    let installed_version = if on_disk {
+        state
+            .version
+            .clone()
+            .or_else(|| staged.as_ref().and_then(|m| m.version.clone()))
+    } else if let Some(m) = staged.as_ref() {
+        m.version.clone()
+    } else {
+        None
+    };
     let update_available = match (installed, installed_version.as_deref(), latest_version) {
         (true, Some(cur), Some(latest)) => cur.trim() != latest.trim(),
         _ => false,
@@ -123,6 +139,13 @@ fn build_status(install_path: &Path, latest_version: Option<&str>) -> PluginTool
             notes.push("Detected Windows / Proton Stardew Valley install.".into());
         }
     }
+    let status_detail = if on_disk {
+        Some("SMAPI detected in the game folder.".into())
+    } else if staged.is_some() {
+        Some("Staged in Emperor (deploy mods to apply to the game folder).".into())
+    } else {
+        None
+    };
     PluginToolStatus {
         id: TOOL_SMAPI.into(),
         name: "SMAPI".into(),
@@ -132,32 +155,35 @@ fn build_status(install_path: &Path, latest_version: Option<&str>) -> PluginTool
         installed_version,
         latest_version: latest_version.map(str::to_string),
         update_available,
-        status_detail: if installed {
-            Some("SMAPI detected in the game folder.".into())
-        } else {
-            None
-        },
+        status_detail,
         notes,
         can_uninstall: installed,
     }
 }
 
-pub fn tools_status(_paths: &Paths, install_path: &Path) -> Vec<PluginToolStatus> {
-    vec![build_status(install_path, None)]
+pub fn tools_status(paths: &Paths, game_id: &str, install_path: &Path) -> Vec<PluginToolStatus> {
+    vec![build_status(paths, game_id, install_path, None)]
 }
 
 pub async fn check_tool_updates(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
 ) -> Result<Vec<PluginToolStatus>> {
     let release = github_release::fetch_latest_release(SMAPI_REPO)
         .await?
         .ok_or_else(|| anyhow!("SMAPI has no GitHub release"))?;
-    Ok(vec![build_status(install_path, Some(&release.tag_name))])
+    Ok(vec![build_status(
+        paths,
+        game_id,
+        install_path,
+        Some(&release.tag_name),
+    )])
 }
 
 pub async fn install_tool(
     paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     tool_id: &str,
 ) -> Result<PluginToolActionResult> {
@@ -180,12 +206,21 @@ pub async fn install_tool(
             installed_files,
         },
     )?;
+    let _ = crate::mods::sync_installed_plugin_tool_tracker(
+        paths,
+        game_id,
+        TOOL_SMAPI,
+        "SMAPI",
+        "stardewvalley",
+        Some(release.tag_name.clone()),
+        true,
+    );
     let message = format!("Installed SMAPI {}.", release.tag_name);
     let warnings: Vec<String> = messages
         .into_iter()
         .filter(|m| m != "Installed SMAPI.")
         .collect();
-    let tool = build_status(install_path, Some(&release.tag_name));
+    let tool = build_status(paths, game_id, install_path, Some(&release.tag_name));
     Ok(PluginToolActionResult {
         tool,
         message,
@@ -194,7 +229,8 @@ pub async fn install_tool(
 }
 
 pub fn uninstall_tool(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     tool_id: &str,
 ) -> Result<PluginToolActionResult> {
@@ -245,7 +281,8 @@ pub fn uninstall_tool(
         let _ = fs::remove_dir_all(&internal);
     }
     remove_state(install_path);
-    let tool = build_status(install_path, None);
+    let _ = crate::mods::remove_plugin_tool_mod(paths, game_id, TOOL_SMAPI);
+    let tool = build_status(paths, game_id, install_path, None);
     Ok(PluginToolActionResult {
         tool,
         message: "Uninstalled SMAPI (preserved your Mods/ folder).".into(),

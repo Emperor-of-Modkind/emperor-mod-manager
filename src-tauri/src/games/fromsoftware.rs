@@ -1694,22 +1694,23 @@ macro_rules! fromsoft_legacy_plugin {
             fn plugin_tools_status(
                 &self,
                 paths: &crate::config::Paths,
-                _game_id: &str,
+                game_id: &str,
                 install_path: &Path,
             ) -> Vec<super::PluginToolStatus> {
-                crate::games::fromsoft_loaders::tools_status(paths, $id, install_path)
+                crate::games::fromsoft_loaders::tools_status(paths, game_id, $id, install_path)
             }
 
             fn check_plugin_tool_updates<'a>(
                 &'a self,
                 paths: &'a crate::config::Paths,
-                _game_id: &'a str,
+                game_id: &'a str,
                 install_path: &'a Path,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<Vec<super::PluginToolStatus>>> + Send + 'a>,
             > {
                 Box::pin(crate::games::fromsoft_loaders::check_tool_updates(
                     paths,
+                    game_id,
                     $id,
                     install_path,
                 ))
@@ -1761,7 +1762,7 @@ macro_rules! fromsoft_legacy_plugin {
             fn uninstall_plugin_tool<'a>(
                 &'a self,
                 paths: &'a crate::config::Paths,
-                _game_id: &'a str,
+                game_id: &'a str,
                 install_path: &'a Path,
                 tool_id: &'a str,
             ) -> std::pin::Pin<
@@ -1773,8 +1774,18 @@ macro_rules! fromsoft_legacy_plugin {
             > {
                 let id = tool_id.to_string();
                 Box::pin(async move {
-                    crate::games::fromsoft_loaders::uninstall_tool(paths, $id, install_path, &id)
+                    crate::games::fromsoft_loaders::uninstall_tool(
+                        paths,
+                        game_id,
+                        $id,
+                        install_path,
+                        &id,
+                    )
                 })
+            }
+
+            fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+                crate::games::fromsoft_loaders::detect_staged_tool($id, content_root)
             }
 
             fn recommended_plugin_tools(
@@ -1907,22 +1918,23 @@ macro_rules! fromsoft_modern_plugin {
             fn plugin_tools_status(
                 &self,
                 paths: &crate::config::Paths,
-                _game_id: &str,
+                game_id: &str,
                 install_path: &Path,
             ) -> Vec<super::PluginToolStatus> {
-                crate::games::fromsoft_loaders::tools_status(paths, $id, install_path)
+                crate::games::fromsoft_loaders::tools_status(paths, game_id, $id, install_path)
             }
 
             fn check_plugin_tool_updates<'a>(
                 &'a self,
                 paths: &'a crate::config::Paths,
-                _game_id: &'a str,
+                game_id: &'a str,
                 install_path: &'a Path,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<Vec<super::PluginToolStatus>>> + Send + 'a>,
             > {
                 Box::pin(crate::games::fromsoft_loaders::check_tool_updates(
                     paths,
+                    game_id,
                     $id,
                     install_path,
                 ))
@@ -1949,7 +1961,7 @@ macro_rules! fromsoft_modern_plugin {
             fn uninstall_plugin_tool<'a>(
                 &'a self,
                 paths: &'a crate::config::Paths,
-                _game_id: &'a str,
+                game_id: &'a str,
                 install_path: &'a Path,
                 tool_id: &'a str,
             ) -> std::pin::Pin<
@@ -1961,8 +1973,18 @@ macro_rules! fromsoft_modern_plugin {
             > {
                 let id = tool_id.to_string();
                 Box::pin(async move {
-                    crate::games::fromsoft_loaders::uninstall_tool(paths, $id, install_path, &id)
+                    crate::games::fromsoft_loaders::uninstall_tool(
+                        paths,
+                        game_id,
+                        $id,
+                        install_path,
+                        &id,
+                    )
                 })
+            }
+
+            fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+                crate::games::fromsoft_loaders::detect_staged_tool($id, content_root)
             }
 
             fn recommended_plugin_tools(

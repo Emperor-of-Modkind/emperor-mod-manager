@@ -51,13 +51,33 @@ pub fn detect_executables(install_path: &str, max: usize) -> Vec<String> {
 
 /// Resolve Steam app ID from install path via appmanifest.
 pub fn steam_app_id_from_install(install_path: &str) -> Option<String> {
-    let install = Path::new(install_path);
+    let trimmed = install_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let install = Path::new(trimmed);
     let steamapps = find_steamapps_dir(install)?;
-    let common = steamapps.join("common");
-    let _ = common;
     let game_name = install.file_name()?.to_str()?;
     let acf_path = find_appmanifest_for_game(&steamapps, game_name)?;
     parse_appmanifest_appid(&acf_path)
+}
+
+/// Check whether Steam already has a local `appworkshop_<app_id>.acf` manifest next to `install_path`.
+pub fn local_workshop_acf_exists(install_path: &str, app_id: u32) -> bool {
+    if app_id == 0 {
+        return false;
+    }
+    let trimmed = install_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(steamapps) = find_steamapps_dir(Path::new(trimmed)) else {
+        return false;
+    };
+    steamapps
+        .join("workshop")
+        .join(format!("appworkshop_{app_id}.acf"))
+        .is_file()
 }
 
 fn find_steamapps_dir(install_path: &Path) -> Option<PathBuf> {
@@ -76,16 +96,23 @@ fn find_steamapps_dir(install_path: &Path) -> Option<PathBuf> {
 fn find_appmanifest_for_game(steamapps: &Path, game_folder: &str) -> Option<PathBuf> {
     let re = Regex::new(r#"^\s*"installdir"\s+"([^"]+)"\s*$"#).ok()?;
     for entry in fs::read_dir(steamapps).ok()? {
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with("appmanifest_") || !name.ends_with(".acf") {
             continue;
         }
-        let content = fs::read_to_string(entry.path()).ok()?;
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
         for line in content.lines() {
             if let Some(cap) = re.captures(line) {
-                if cap.get(1).is_some_and(|m| m.as_str() == game_folder) {
+                if cap
+                    .get(1)
+                    .is_some_and(|m| m.as_str().trim().eq_ignore_ascii_case(game_folder))
+                {
                     return Some(entry.path());
                 }
             }
@@ -180,4 +207,36 @@ pub fn find_launch_executables(install_path: &str, max: usize) -> Vec<PathBuf> {
     }
     #[cfg(not(unix))]
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steam_app_id_from_install_handles_case_trailing_slash_and_corrupt_acf() {
+        let dir = tempfile::tempdir().unwrap();
+        let steamapps = dir.path().join("steamapps");
+        let game_dir = steamapps.join("common").join("RimWorld");
+        fs::create_dir_all(&game_dir).unwrap();
+        // Write a corrupt non-UTF8 manifest that should be skipped rather than aborting.
+        fs::write(steamapps.join("appmanifest_000001.acf"), [0xFF, 0xFE, 0x00]).unwrap();
+        fs::write(
+            steamapps.join("appmanifest_294100.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"294100\"\n\t\"installdir\"\t\t\"rimworld\"\n}\n",
+        )
+        .unwrap();
+
+        let with_slash = format!("{}/", game_dir.to_string_lossy());
+        assert_eq!(
+            steam_app_id_from_install(&with_slash).as_deref(),
+            Some("294100")
+        );
+        assert!(!local_workshop_acf_exists(&with_slash, 294100));
+
+        let workshop = steamapps.join("workshop");
+        fs::create_dir_all(&workshop).unwrap();
+        fs::write(workshop.join("appworkshop_294100.acf"), "\"AppWorkshop\" {}").unwrap();
+        assert!(local_workshop_acf_exists(&with_slash, 294100));
+    }
 }

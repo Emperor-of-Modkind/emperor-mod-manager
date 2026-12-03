@@ -25,7 +25,10 @@ use crate::rate_limit::{
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod requirements;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use requirements::{collect_missing, MissingRequirements, RequirementRoot, StagedNexusMod};
+pub use requirements::{
+    collect_missing, MissingRequirements, RaftmoddingRequirementDownload, RequirementRoot,
+    StagedNexusMod, SteamRequirementDownload,
+};
 
 const REST_BASE: &str = "https://api.nexusmods.com/v1";
 const GQL_URL: &str = "https://api.nexusmods.com/v2/graphql";
@@ -234,6 +237,10 @@ pub struct CollectionHit {
     pub package_name: Option<String>,
     #[serde(default)]
     pub latest_version: Option<String>,
+    #[serde(default)]
+    pub steam_app_id: Option<u32>,
+    #[serde(default)]
+    pub steam_collection_id: Option<u64>,
 }
 
 fn nexus_collection_source() -> String {
@@ -1676,6 +1683,8 @@ impl NexusClient {
                     namespace: None,
                     package_name: None,
                     latest_version: None,
+                    steam_app_id: None,
+                    steam_collection_id: None,
                 })
             })
             .collect();

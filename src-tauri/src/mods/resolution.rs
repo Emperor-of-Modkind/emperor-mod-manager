@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    check_staged_mod_integrity, find_all_modio_mods, find_all_nexus_mod,
-    find_all_thunderstore_packages, find_modio_file, find_nexus_file,
-    find_thunderstore_package_version, InstalledCollections, LoadOrder, ModSource, StagedMod,
+    check_staged_mod_integrity, find_all_modio_mods, find_all_nexus_mod, find_all_raftmodding_mods,
+    find_all_steam_mods, find_all_thunderstore_packages, find_modio_file, find_nexus_file,
+    find_raftmodding_mod, find_steam_mod, find_thunderstore_package_version, InstalledCollections,
+    LoadOrder, ModSource, StagedMod,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +33,19 @@ pub enum IncomingModSpec {
         modio_game_id: u32,
         modio_mod_id: u64,
         file_id: Option<u64>,
+        name: String,
+        version: Option<String>,
+    },
+    Steam {
+        app_id: u32,
+        published_file_id: u64,
+        time_updated: Option<u64>,
+        name: String,
+        version: Option<String>,
+    },
+    Raftmodding {
+        mod_slug: String,
+        version_id: Option<u64>,
         name: String,
         version: Option<String>,
     },
@@ -68,6 +82,26 @@ impl IncomingModSpec {
                 file_id.unwrap_or(0),
                 version.as_deref().unwrap_or("").trim().to_lowercase()
             ),
+            IncomingModSpec::Steam {
+                app_id,
+                published_file_id,
+                time_updated,
+                ..
+            } => format!(
+                "steam:{app_id}:{published_file_id}:{}",
+                time_updated.unwrap_or(0)
+            ),
+            IncomingModSpec::Raftmodding {
+                mod_slug,
+                version_id,
+                version,
+                ..
+            } => format!(
+                "raftmodding:{}:{}:{}",
+                mod_slug.trim().to_ascii_lowercase(),
+                version_id.unwrap_or(0),
+                version.as_deref().unwrap_or("").trim().to_lowercase()
+            ),
         }
     }
 
@@ -76,6 +110,8 @@ impl IncomingModSpec {
             IncomingModSpec::Nexus { .. } => ModSource::Nexus,
             IncomingModSpec::Thunderstore { .. } => ModSource::Thunderstore,
             IncomingModSpec::Modio { .. } => ModSource::Modio,
+            IncomingModSpec::Steam { .. } => ModSource::Steam,
+            IncomingModSpec::Raftmodding { .. } => ModSource::Raftmodding,
         }
     }
 
@@ -84,6 +120,8 @@ impl IncomingModSpec {
             IncomingModSpec::Nexus { name, .. } => name,
             IncomingModSpec::Thunderstore { display_name, .. } => display_name,
             IncomingModSpec::Modio { name, .. } => name,
+            IncomingModSpec::Steam { name, .. } => name,
+            IncomingModSpec::Raftmodding { name, .. } => name,
         }
     }
 
@@ -91,7 +129,9 @@ impl IncomingModSpec {
         match self {
             IncomingModSpec::Nexus { version, .. }
             | IncomingModSpec::Thunderstore { version, .. }
-            | IncomingModSpec::Modio { version, .. } => version.as_deref(),
+            | IncomingModSpec::Modio { version, .. }
+            | IncomingModSpec::Steam { version, .. }
+            | IncomingModSpec::Raftmodding { version, .. } => version.as_deref(),
         }
     }
 
@@ -100,6 +140,8 @@ impl IncomingModSpec {
             IncomingModSpec::Nexus { file_id, .. } => Some(*file_id),
             IncomingModSpec::Thunderstore { .. } => None,
             IncomingModSpec::Modio { file_id, .. } => *file_id,
+            IncomingModSpec::Steam { time_updated, .. } => *time_updated,
+            IncomingModSpec::Raftmodding { version_id, .. } => *version_id,
         }
     }
 
@@ -238,6 +280,32 @@ fn find_exact_match<'a>(order: &'a LoadOrder, spec: &IncomingModSpec) -> Option<
             *file_id,
             version.as_deref(),
         ),
+        IncomingModSpec::Steam {
+            app_id,
+            published_file_id,
+            time_updated,
+            ..
+        } => find_steam_mod(order, *app_id, *published_file_id).filter(|m| {
+            time_updated.is_none()
+                || m.steam_time_updated.is_none()
+                || m.steam_time_updated == *time_updated
+        }),
+        IncomingModSpec::Raftmodding {
+            mod_slug,
+            version_id,
+            version,
+            ..
+        } => find_raftmodding_mod(order, mod_slug).filter(|m| {
+            if let (Some(want_vid), Some(have_vid)) = (*version_id, m.raftmodding_version_id) {
+                return want_vid == have_vid;
+            }
+            match (version.as_deref(), m.version.as_deref()) {
+                (Some(w), Some(h)) if !w.trim().is_empty() && !h.trim().is_empty() => {
+                    w.trim().eq_ignore_ascii_case(h.trim())
+                }
+                _ => true,
+            }
+        }),
     }
 }
 
@@ -252,6 +320,12 @@ fn find_same_identity_rows<'a>(order: &'a LoadOrder, spec: &IncomingModSpec) -> 
             modio_mod_id,
             ..
         } => find_all_modio_mods(order, *modio_game_id, *modio_mod_id),
+        IncomingModSpec::Steam {
+            app_id,
+            published_file_id,
+            ..
+        } => find_all_steam_mods(order, *app_id, *published_file_id),
+        IncomingModSpec::Raftmodding { mod_slug, .. } => find_all_raftmodding_mods(order, mod_slug),
     }
 }
 

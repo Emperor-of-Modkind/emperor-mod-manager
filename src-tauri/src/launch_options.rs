@@ -14,6 +14,8 @@ pub struct LaunchComposeInput<'a> {
     pub source: LaunchCommandSource,
     pub launcher_options: Option<&'a str>,
     pub auto_env_vars: &'a [LaunchEnvVar],
+    /// Auto-injected wrapper tokens placed immediately before `%command%` (e.g. RML Proton shim).
+    pub auto_wrappers: &'a [String],
     pub global: &'a GlobalLaunchOptions,
     pub use_global: bool,
     pub custom_env_vars: &'a [LaunchEnvVar],
@@ -386,6 +388,14 @@ pub fn compose_launch_command(input: &LaunchComposeInput<'_>) -> ComposedLaunchC
         }
     }
 
+    // 5. Auto-injected wrappers (e.g. RML Proton shim) placed immediately before %command%
+    for tok in input.auto_wrappers {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            push_unique_token(&mut wrappers, trimmed.to_string());
+        }
+    }
+
     let mut parts: Vec<String> = env_vars.iter().map(format_env_var).collect();
     parts.extend(wrappers.iter().cloned());
     if let Some(me3_game) = input.me3_game {
@@ -462,6 +472,7 @@ mod tests {
             source: LaunchCommandSource::Emperor,
             launcher_options: Some("STEAM_ONLY_VAR=1 %command% --steam-arg"),
             auto_env_vars: &auto,
+            auto_wrappers: &[],
             global: &global,
             use_global: true,
             custom_env_vars: &[LaunchEnvVar {
@@ -509,6 +520,7 @@ mod tests {
             source: LaunchCommandSource::Merged,
             launcher_options: Some("PROTON_ENABLE_WAYLAND=1 mangohud %command% -novid"),
             auto_env_vars: &auto,
+            auto_wrappers: &[],
             global: &global,
             use_global: true,
             custom_env_vars: &[],
@@ -541,6 +553,7 @@ mod tests {
             source: LaunchCommandSource::Emperor,
             launcher_options: None,
             auto_env_vars: &[],
+            auto_wrappers: &[],
             global: &global,
             use_global: false,
             custom_env_vars: &[],
@@ -572,6 +585,7 @@ mod tests {
             source: LaunchCommandSource::Launcher,
             launcher_options: Some("PROTON_LOG=1 %command%"),
             auto_env_vars: &auto,
+            auto_wrappers: &[],
             global: &global,
             use_global: true,
             custom_env_vars: &[],
@@ -581,5 +595,51 @@ mod tests {
             me3_game: None,
         });
         assert_eq!(composed.effective_command, "PROTON_LOG=1 %command%");
+    }
+
+    #[test]
+    fn places_auto_wrappers_before_command_and_deduplicates() {
+        let global = GlobalLaunchOptions::default();
+        let auto_env = vec![LaunchEnvVar {
+            name: "WINEDLLOVERRIDES".into(),
+            value: "winhttp=n,b".into(),
+        }];
+        let auto_wrap = vec!["\"/games/Raft/emperor-rml-shim.sh\"".to_string()];
+        let composed = compose_launch_command(&LaunchComposeInput {
+            source: LaunchCommandSource::Merged,
+            launcher_options: Some("gamemoderun %command%"),
+            auto_env_vars: &auto_env,
+            auto_wrappers: &auto_wrap,
+            global: &global,
+            use_global: false,
+            custom_env_vars: &[],
+            custom_wrapper: None,
+            custom_launch_args: None,
+            custom_raw_command: None,
+            me3_game: None,
+        });
+        assert_eq!(
+            composed.effective_command,
+            "WINEDLLOVERRIDES=winhttp=n,b gamemoderun \"/games/Raft/emperor-rml-shim.sh\" %command%"
+        );
+
+        // Already present in launcher_options -> deduplicated.
+        let dedup = compose_launch_command(&LaunchComposeInput {
+            source: LaunchCommandSource::Merged,
+            launcher_options: Some("gamemoderun \"/games/Raft/emperor-rml-shim.sh\" %command%"),
+            auto_env_vars: &auto_env,
+            auto_wrappers: &auto_wrap,
+            global: &global,
+            use_global: false,
+            custom_env_vars: &[],
+            custom_wrapper: None,
+            custom_launch_args: None,
+            custom_raw_command: None,
+            me3_game: None,
+        });
+        assert_eq!(
+            dedup.effective_command,
+            "WINEDLLOVERRIDES=winhttp=n,b gamemoderun \"/games/Raft/emperor-rml-shim.sh\" %command%"
+        );
     }
 }

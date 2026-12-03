@@ -72,12 +72,24 @@ pub fn dmf_present(install_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn build_dml_status(install_path: &Path, latest_version: Option<&str>) -> PluginToolStatus {
-    let installed = dml_present(install_path);
+fn build_dml_status(
+    paths: &Paths,
+    game_id: &str,
+    install_path: &Path,
+    latest_version: Option<&str>,
+) -> PluginToolStatus {
+    let on_disk = dml_present(install_path);
+    let staged = crate::mods::find_staged_file_backed_plugin_tool(paths, game_id, TOOL_DML);
+    let installed = on_disk || staged.is_some();
     let patched = bundle_already_patched(install_path);
     let state = load_state(install_path);
-    let installed_version = if installed {
-        state.dml_version.clone()
+    let installed_version = if on_disk {
+        state
+            .dml_version
+            .clone()
+            .or_else(|| staged.as_ref().and_then(|m| m.version.clone()))
+    } else if let Some(m) = staged.as_ref() {
+        m.version.clone()
     } else {
         None
     };
@@ -85,10 +97,12 @@ fn build_dml_status(install_path: &Path, latest_version: Option<&str>) -> Plugin
         (true, Some(cur), Some(latest)) => cur.trim() != latest.trim(),
         _ => false,
     };
-    let status_detail = if installed && patched {
+    let status_detail = if on_disk && patched {
         Some("Mod Loader detected and bundle_database.data is patched.".into())
-    } else if installed {
+    } else if on_disk {
         Some("Mod Loader files detected (bundle_database.data not patched yet; deploy or reinstall to patch).".into())
+    } else if staged.is_some() {
+        Some("Staged in Emperor (deploy mods to apply to the game folder).".into())
     } else {
         None
     };
@@ -107,17 +121,36 @@ fn build_dml_status(install_path: &Path, latest_version: Option<&str>) -> Plugin
     }
 }
 
-fn build_dmf_status(install_path: &Path, latest_version: Option<&str>) -> PluginToolStatus {
-    let installed = dmf_present(install_path);
+fn build_dmf_status(
+    paths: &Paths,
+    game_id: &str,
+    install_path: &Path,
+    latest_version: Option<&str>,
+) -> PluginToolStatus {
+    let on_disk = dmf_present(install_path);
+    let staged = crate::mods::find_staged_file_backed_plugin_tool(paths, game_id, TOOL_DMF);
+    let installed = on_disk || staged.is_some();
     let state = load_state(install_path);
-    let installed_version = if installed {
-        state.dmf_version.clone()
+    let installed_version = if on_disk {
+        state
+            .dmf_version
+            .clone()
+            .or_else(|| staged.as_ref().and_then(|m| m.version.clone()))
+    } else if let Some(m) = staged.as_ref() {
+        m.version.clone()
     } else {
         None
     };
     let update_available = match (installed, installed_version.as_deref(), latest_version) {
         (true, Some(cur), Some(latest)) => cur.trim() != latest.trim(),
         _ => false,
+    };
+    let status_detail = if on_disk {
+        Some("mods/dmf detected in the game folder.".into())
+    } else if staged.is_some() {
+        Some("Staged in Emperor (deploy mods to apply to the game folder).".into())
+    } else {
+        None
     };
     PluginToolStatus {
         id: TOOL_DMF.into(),
@@ -128,33 +161,30 @@ fn build_dmf_status(install_path: &Path, latest_version: Option<&str>) -> Plugin
         installed_version,
         latest_version: latest_version.map(str::to_string),
         update_available,
-        status_detail: if installed {
-            Some("mods/dmf detected in the game folder.".into())
-        } else {
-            None
-        },
+        status_detail,
         notes: vec!["Downloaded from Nexus Mods (Premium direct download, or Download Assist for free accounts).".into()],
         can_uninstall: installed,
     }
 }
 
-pub fn tools_status(_paths: &Paths, install_path: &Path) -> Vec<PluginToolStatus> {
+pub fn tools_status(paths: &Paths, game_id: &str, install_path: &Path) -> Vec<PluginToolStatus> {
     vec![
-        build_dml_status(install_path, None),
-        build_dmf_status(install_path, None),
+        build_dml_status(paths, game_id, install_path, None),
+        build_dmf_status(paths, game_id, install_path, None),
     ]
 }
 
 pub async fn check_tool_updates(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
 ) -> Result<Vec<PluginToolStatus>> {
     let latest_dml = github_release::fetch_latest_release(DML_REPO)
         .await?
         .map(|r| r.tag_name);
     Ok(vec![
-        build_dml_status(install_path, latest_dml.as_deref()),
-        build_dmf_status(install_path, None),
+        build_dml_status(paths, game_id, install_path, latest_dml.as_deref()),
+        build_dmf_status(paths, game_id, install_path, None),
     ])
 }
 
@@ -164,7 +194,7 @@ pub async fn install_tool_ctx(
 ) -> Result<PluginToolInstallOutcome> {
     match tool_id {
         TOOL_DML => {
-            let res = install_dml(ctx.paths, ctx.install_path).await?;
+            let res = install_dml(ctx.paths, ctx.game_id, ctx.install_path).await?;
             Ok(PluginToolInstallOutcome::Done(res))
         }
         TOOL_DMF => install_dmf_ctx(ctx).await,
@@ -172,7 +202,11 @@ pub async fn install_tool_ctx(
     }
 }
 
-async fn install_dml(paths: &Paths, install_path: &Path) -> Result<PluginToolActionResult> {
+async fn install_dml(
+    paths: &Paths,
+    game_id: &str,
+    install_path: &Path,
+) -> Result<PluginToolActionResult> {
     let release = github_release::fetch_latest_release(DML_REPO)
         .await?
         .ok_or_else(|| anyhow!("Darktide Mod Loader has no GitHub releases"))?;
@@ -210,7 +244,16 @@ async fn install_dml(paths: &Paths, install_path: &Path) -> Result<PluginToolAct
         Err(e) => warnings.push(format!("Darktide patcher failed: {e:#}")),
     }
 
-    let tool = build_dml_status(install_path, Some(&release.tag_name));
+    let _ = crate::mods::sync_installed_plugin_tool_tracker(
+        paths,
+        game_id,
+        TOOL_DML,
+        "Darktide Mod Loader",
+        DMF_NEXUS_DOMAIN,
+        Some(release.tag_name.clone()),
+        true,
+    );
+    let tool = build_dml_status(paths, game_id, install_path, Some(&release.tag_name));
     Ok(PluginToolActionResult {
         tool,
         message: format!("Installed Darktide Mod Loader ({}).", release.tag_name),
@@ -221,7 +264,9 @@ async fn install_dml(paths: &Paths, install_path: &Path) -> Result<PluginToolAct
 async fn install_dmf_ctx(ctx: &PluginToolInstallContext<'_>) -> Result<PluginToolInstallOutcome> {
     match (ctx.nexus, ctx.premium) {
         (Some(client), true) => {
-            let res = download_and_install_dmf_nexus(client, ctx.paths, ctx.install_path).await?;
+            let res =
+                download_and_install_dmf_nexus(client, ctx.paths, ctx.game_id, ctx.install_path)
+                    .await?;
             Ok(PluginToolInstallOutcome::Done(res))
         }
         (Some(client), false) => {
@@ -254,6 +299,7 @@ async fn install_dmf_ctx(ctx: &PluginToolInstallContext<'_>) -> Result<PluginToo
 async fn download_and_install_dmf_nexus(
     client: &NexusClient,
     paths: &Paths,
+    game_id: &str,
     install_path: &Path,
 ) -> Result<PluginToolActionResult> {
     let files = client
@@ -293,7 +339,8 @@ async fn download_and_install_dmf_nexus(
         let _ = fs::remove_dir_all(&dl_dir);
         return Err(e);
     }
-    let install_res = install_dmf_from_archive_inner(paths, install_path, &archive_path, version);
+    let install_res =
+        install_dmf_from_archive_inner(paths, game_id, install_path, &archive_path, version);
     let _ = fs::remove_dir_all(&dl_dir);
     install_res
 }
@@ -307,11 +354,12 @@ pub fn install_tool_from_archive(
     if tool_id != TOOL_DMF {
         anyhow::bail!("unknown Darktide archive tool: {tool_id}");
     }
-    install_dmf_from_archive_inner(paths, install_path, archive, None)
+    install_dmf_from_archive_inner(paths, "", install_path, archive, None)
 }
 
 fn install_dmf_from_archive_inner(
     paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     archive: &Path,
     version: Option<String>,
@@ -341,7 +389,16 @@ fn install_dmf_from_archive_inner(
     state.dmf_version = version.or_else(|| Some("installed".into()));
     save_state(install_path, &state)?;
 
-    let tool = build_dmf_status(install_path, None);
+    let _ = crate::mods::sync_installed_plugin_tool_tracker(
+        paths,
+        game_id,
+        TOOL_DMF,
+        "Darktide Mod Framework (DMF)",
+        DMF_NEXUS_DOMAIN,
+        state.dmf_version.clone(),
+        true,
+    );
+    let tool = build_dmf_status(paths, game_id, install_path, None);
     Ok(PluginToolActionResult {
         tool,
         message: "Installed Darktide Mod Framework (DMF) into mods/dmf.".into(),
@@ -354,7 +411,8 @@ pub fn tool_assist_ready(install_path: &Path, tool_id: &str) -> bool {
 }
 
 pub fn uninstall_tool(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     tool_id: &str,
 ) -> Result<PluginToolActionResult> {
@@ -393,7 +451,8 @@ pub fn uninstall_tool(
             state.dml_version = None;
             state.dml_files.clear();
             let _ = save_state(install_path, &state);
-            let tool = build_dml_status(install_path, None);
+            let _ = crate::mods::remove_plugin_tool_mod(paths, game_id, TOOL_DML);
+            let tool = build_dml_status(paths, game_id, install_path, None);
             Ok(PluginToolActionResult {
                 tool,
                 message: "Uninstalled Darktide Mod Loader (preserved your mods/ folder).".into(),
@@ -408,7 +467,8 @@ pub fn uninstall_tool(
             }
             state.dmf_version = None;
             let _ = save_state(install_path, &state);
-            let tool = build_dmf_status(install_path, None);
+            let _ = crate::mods::remove_plugin_tool_mod(paths, game_id, TOOL_DMF);
+            let tool = build_dmf_status(paths, game_id, install_path, None);
             Ok(PluginToolActionResult {
                 tool,
                 message: "Uninstalled Darktide Mod Framework (DMF).".into(),
@@ -461,6 +521,16 @@ pub fn recommended_tools(
     recs
 }
 
+pub fn detect_staged_tool(root: &Path) -> Option<&'static str> {
+    if looks_like_dml_root(root) {
+        Some(TOOL_DML)
+    } else if looks_like_dmf_root(root) {
+        Some(TOOL_DMF)
+    } else {
+        None
+    }
+}
+
 fn looks_like_dml_root(root: &Path) -> bool {
     root.join("toggle_darktide_mods.bat").is_file()
         || root.join("tools").join("dtkit-patch.exe").is_file()
@@ -469,6 +539,8 @@ fn looks_like_dml_root(root: &Path) -> bool {
 
 fn looks_like_dmf_root(root: &Path) -> bool {
     root.join("dmf").is_dir()
+        || root.join("mods").join("dmf").is_dir()
+        || root.join("dmf.mod").is_file()
         || root
             .file_name()
             .and_then(|n| n.to_str())
@@ -634,9 +706,80 @@ mod tests {
         )
         .unwrap();
 
-        let res = uninstall_tool(&paths, &install, TOOL_DML).unwrap();
+        let res = uninstall_tool(&paths, "game-dt-test", &install, TOOL_DML).unwrap();
         assert!(!res.tool.installed);
         assert!(!install.join("tools/dtkit-patch.exe").exists());
         assert!(install.join("mods/scoreboard/scoreboard.mod").is_file());
+    }
+
+    #[test]
+    fn adopts_staged_dml_and_dmf_and_reports_installed_before_deploy() {
+        use crate::games::{GamePlugin, Warhammer40kDarktidePlugin};
+        use crate::mods::{LoadOrder, ModSource, StagedMod};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(tmp.path());
+        let game_id = "game-dt-adopt";
+        crate::config::ensure_game_dirs(&paths, game_id).unwrap();
+        let install = tmp.path().join("game");
+        fs::create_dir_all(&install).unwrap();
+
+        let dml_stage = paths.mods_dir(game_id).join("dml_stage");
+        fs::create_dir_all(dml_stage.join("tools")).unwrap();
+        fs::write(dml_stage.join("tools/dtkit-patch.exe"), b"x").unwrap();
+
+        let dmf_stage = paths.mods_dir(game_id).join("dmf_stage");
+        fs::create_dir_all(dmf_stage.join("dmf")).unwrap();
+        fs::write(dmf_stage.join("dmf/dmf.lua"), b"x").unwrap();
+
+        let order = LoadOrder {
+            mods: vec![
+                StagedMod {
+                    id: "m-dml".into(),
+                    name: "Darktide Mod Loader".into(),
+                    source: ModSource::Nexus,
+                    version: Some("1.0.0".into()),
+                    domain: "warhammer40kdarktide".into(),
+                    staging_path: dml_stage.to_string_lossy().into(),
+                    enabled: true,
+                    order: 1,
+                    ..Default::default()
+                },
+                StagedMod {
+                    id: "m-dmf".into(),
+                    name: "Darktide Mod Framework".into(),
+                    source: ModSource::Nexus,
+                    version: Some("2.0.0".into()),
+                    domain: "warhammer40kdarktide".into(),
+                    staging_path: dmf_stage.to_string_lossy().into(),
+                    enabled: true,
+                    order: 2,
+                    ..Default::default()
+                },
+            ],
+        };
+        crate::mods::save_loadorder(&paths, game_id, &order).unwrap();
+
+        let changed = Warhammer40kDarktidePlugin
+            .adopt_legacy_plugin_tools(&paths, game_id, &install)
+            .unwrap();
+        assert!(changed);
+
+        let updated = crate::mods::load_loadorder(&paths, game_id).unwrap();
+        assert_eq!(updated.mods.len(), 2);
+        assert_eq!(
+            updated.mods.iter().find(|m| m.id == "m-dml").unwrap().plugin_tool_id.as_deref(),
+            Some(TOOL_DML)
+        );
+        assert_eq!(
+            updated.mods.iter().find(|m| m.id == "m-dmf").unwrap().plugin_tool_id.as_deref(),
+            Some(TOOL_DMF)
+        );
+
+        let statuses = Warhammer40kDarktidePlugin.plugin_tools_status(&paths, game_id, &install);
+        assert!(statuses.iter().all(|s| s.installed));
+        assert!(statuses
+            .iter()
+            .all(|s| s.status_detail.as_deref().unwrap_or("").contains("Staged")));
     }
 }

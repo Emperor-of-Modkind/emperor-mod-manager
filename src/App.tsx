@@ -13,14 +13,18 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import type { IconDefinition } from "@fortawesome/fontawesome-svg-core";
 import {
   faArrowDown,
   faArrowDownWideShort,
+  faArrowLeft,
+  faArrowRight,
   faArrowUp,
   faBars,
   faCaretDown,
   faChevronRight,
   faCircleInfo,
+  faCompass,
   faCopy,
   faDownload,
   faEye,
@@ -28,17 +32,22 @@ import {
   faFileImport,
   faFilter,
   faFloppyDisk,
+  faGamepad,
   faGear,
+  faHouse,
+  faLayerGroup,
   faSliders,
   faLink,
   faLock,
   faMagnifyingGlass,
   faPlay,
   faPlus,
+  faPuzzlePiece,
   faRightLeft,
   faRotateLeft,
   faStop,
   faTrashCan,
+  faUsers,
   faWrench,
   faXmark,
 } from "@fortawesome/free-solid-svg-icons";
@@ -50,8 +59,9 @@ import { useReducedMotion } from "motion/react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
-import appLogo from "./assets/app-logo.png";
+import appLogo from "./assets/app-logo.svg";
 import { AccountConnections } from "./AccountConnections";
+import { SteamCmdSetupModal } from "./SteamCmdSetupModal";
 import {
   CollectionDetailView,
   CollectionStats,
@@ -112,6 +122,7 @@ import {
 import {
   catalogFilterMismatchMessage,
   clampCatalogSourceFilter,
+  configuredCatalogMarks,
   type CatalogSourceFilter,
 } from "./catalogSources";
 import { SourceMark, sourceMarkName } from "./SourceMark";
@@ -256,6 +267,12 @@ import type {
   LibrarySection,
   LauncherInstallProgress,
   SteamSyncStatus,
+  SteamCmdStatus,
+  SteamWorkshopItem,
+  SteamWorkshopCollectionDetail,
+  SteamRequirementDownload,
+  RaftmoddingRequirementDownload,
+  LocalWorkshopItem,
   DownloadItem,
   FriendsState,
   GameHealth,
@@ -283,6 +300,8 @@ import type {
   InstallClickBehavior,
   TsPackageDetail,
   ModioModDetail,
+  RmModDetail,
+  ModSource,
   ModioFileInfo,
   OrphanScan,
   CollectionVersionAdvice,
@@ -311,7 +330,8 @@ import {
 import "./App.css";
 import { accentInk, contentRoles } from "./contrast";
 
-type Tab = "setup" | "library" | "collections" | "friends" | "browse" | "downloads" | "tools" | "settings";
+type Tab = "setup" | "library" | "friends" | "browse" | "downloads" | "tools" | "settings";
+type LibraryTab = "games" | "collections";
 type ViewMode = "list" | "grid";
 type BrowseListDensity = "compact" | "posters";
 type DetailTab = "info" | "files";
@@ -355,7 +375,9 @@ function catalogHasHit(s: CatalogSuggestion | null | undefined): boolean {
   return Boolean(
     s?.nexus_domain ||
       s?.thunderstore_community ||
-      (s?.modio_game_id != null && s.modio_game_id > 0),
+      (s?.modio_game_id != null && s.modio_game_id > 0) ||
+      (s?.steam_workshop_app_id != null && s.steam_workshop_app_id > 0) ||
+      s?.raftmodding_enabled,
   );
 }
 
@@ -433,6 +455,18 @@ function catalogHints(
     tags.push({
       source: "modio",
       label: `mod.io: ${s.modio_name ?? String(s.modio_game_id)}`,
+    });
+  }
+  if (s.steam_workshop_app_id != null && s.steam_workshop_app_id > 0) {
+    tags.push({
+      source: "steam",
+      label: `Steam Workshop: ${s.steam_workshop_name ?? String(s.steam_workshop_app_id)}`,
+    });
+  }
+  if (s.raftmodding_enabled) {
+    tags.push({
+      source: "raftmodding",
+      label: "RaftModding",
     });
   }
   return tags;
@@ -549,6 +583,30 @@ export function catalogHitFromStaged(mod: StagedMod, game: ManagedGame): Catalog
       latest_version: mod.version,
     };
   }
+  if (source === "steam") {
+    if (mod.steam_app_id == null || mod.steam_published_file_id == null) return null;
+    return {
+      ...blankCatalogHit(
+        "steam",
+        `steam:${mod.steam_app_id}:${mod.steam_published_file_id}`,
+        mod.name,
+      ),
+      steam_app_id: mod.steam_app_id,
+      steam_published_file_id: mod.steam_published_file_id,
+      steam_time_updated: mod.steam_time_updated ?? null,
+      latest_version: mod.version,
+    };
+  }
+  if (source === "raftmodding") {
+    const slug = mod.raftmodding_mod_id?.trim();
+    if (!slug) return null;
+    return {
+      ...blankCatalogHit("raftmodding", `raftmodding:${slug}`, mod.name),
+      raftmodding_mod_id: slug,
+      profile_url: `https://www.raftmodding.com/mods/${encodeURIComponent(slug)}`,
+      latest_version: mod.version,
+    };
+  }
   const domain = mod.domain || game.nexus_domain;
   if (!domain || !mod.nexus_mod_id) return null;
   return {
@@ -591,6 +649,28 @@ export function catalogHitFromDownload(
       modio_mod_id: page.modio_mod_id,
     };
   }
+  if (page.source === "steam") {
+    if (!page.app_id || !page.published_file_id) return null;
+    return {
+      ...blankCatalogHit(
+        "steam",
+        `steam:${page.app_id}:${page.published_file_id}`,
+        item.label,
+      ),
+      steam_app_id: page.app_id,
+      steam_published_file_id: page.published_file_id,
+    };
+  }
+  if (page.source === "raftmodding") {
+    const slug = page.mod_slug?.trim();
+    if (!slug) return null;
+    return {
+      ...blankCatalogHit("raftmodding", `raftmodding:${slug}`, item.label),
+      raftmodding_mod_id: slug,
+      profile_url: `https://www.raftmodding.com/mods/${encodeURIComponent(slug)}`,
+    };
+  }
+  if (page.source !== "nexus") return null;
   if (!page.domain || !page.mod_id) return null;
   return {
     ...blankCatalogHit("nexus", `nexus:${page.domain}:${page.mod_id}`, item.label),
@@ -630,6 +710,10 @@ export function installedFileIdsForCatalog(
     if (source === "modio") {
       if (mod.modio_file_id != null && mod.modio_file_id > 0) {
         ids.add(mod.modio_file_id);
+      }
+    } else if (source === "raftmodding") {
+      if (mod.raftmodding_version_id != null && mod.raftmodding_version_id > 0) {
+        ids.add(mod.raftmodding_version_id);
       }
     } else if (source === "nexus" && mod.nexus_file_id > 0) {
       ids.add(mod.nexus_file_id);
@@ -827,7 +911,7 @@ const STAGED_MOD_SORTS = [
   { value: "nameDesc", label: "Name Z–A" },
 ] as const;
 
-function collectionHitSource(c: CollectionHit): "nexus" | "thunderstore" {
+function collectionHitSource(c: CollectionHit): "nexus" | "thunderstore" | "steam" {
   return c.source ?? "nexus";
 }
 
@@ -835,7 +919,7 @@ function collectionHitKey(c: CollectionHit): string {
   return c.id || `${collectionHitSource(c)}:${c.slug}`;
 }
 
-function stagedModSource(m: StagedMod): "nexus" | "thunderstore" | "modio" {
+function stagedModSource(m: StagedMod): ModSource {
   return m.source ?? "nexus";
 }
 
@@ -855,6 +939,7 @@ function installedCollectionSourceLabel(c: InstalledCollection): string {
   if (c.source === "thunderstore") {
     return c.kind === "profile" ? "Thunderstore profile" : "Thunderstore modpack";
   }
+  if (c.source === "steam") return "Steam Workshop collection";
   return "Nexus collection";
 }
 
@@ -1570,8 +1655,11 @@ const BrowseModGridCard = memo(function BrowseModGridCard({
         </button>
       );
     }
-    if (m.source === "nexus") {
-      const installLabel = isPremium ? "Install" : "Download Assist";
+    if (m.source === "nexus" || m.source === "steam" || m.source === "raftmodding") {
+      const installLabel =
+        m.source === "steam" || m.source === "raftmodding" || isPremium
+          ? "Install"
+          : "Download Assist";
       return (
         <>
           {viewButton}
@@ -2166,7 +2254,14 @@ export default function App() {
   const gameSavedOpenRef = useRef(0);
   const [browseViewSettled, setBrowseViewSettled] = useState<string | null>(null);
   const [libraryShellSettled, setLibraryShellSettled] = useState<string | null>(null);
-  const [collectionsViewSettled, setCollectionsViewSettled] = useState<string | null>(null);
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>("games");
+  const [activeGameSwitcherOpen, setActiveGameSwitcherOpen] = useState(false);
+  const [activeGamePopoverPos, setActiveGamePopoverPos] = useState<{
+    left: number;
+    bottom: number;
+  } | null>(null);
+  const activeGameAnchorRef = useRef<HTMLDivElement | null>(null);
+  const activeGameCloseTimerRef = useRef<number | null>(null);
   const [browseMeta, setBrowseMeta] = useState<BrowseMeta | null>(null);
   const [browseDetail, setBrowseDetail] = useState<BrowseDetail | null>(null);
   const [browseReturnTab, setBrowseReturnTab] = useState<Tab | null>(null);
@@ -2222,9 +2317,26 @@ export default function App() {
   const [tsVersion, setTsVersion] = useState("");
   const [modioDetail, setModioDetail] = useState<ModioModDetail | null>(null);
   const [modioFiles, setModioFiles] = useState<ModioFileInfo[]>([]);
+  const [steamDetail, setSteamDetail] = useState<SteamWorkshopItem | null>(null);
+  const [steamCollectionDetail, setSteamCollectionDetail] =
+    useState<SteamWorkshopCollectionDetail | null>(null);
+  const [rmDetail, setRmDetail] = useState<RmModDetail | null>(null);
   const [modFiles, setModFiles] = useState<ModFileInfo[]>([]);
   const [modioKeyInput, setModioKeyInput] = useState("");
   const [modioGameIdEdit, setModioGameIdEdit] = useState("");
+  const [steamAppIdEdit, setSteamAppIdEdit] = useState("");
+  const [raftmoddingEdit, setRaftmoddingEdit] = useState(false);
+  const [steamCmdStatus, setSteamCmdStatus] = useState<SteamCmdStatus | null>(null);
+  const [steamCmdPathInput, setSteamCmdPathInput] = useState("");
+  const [steamCmdBusy, setSteamCmdBusy] = useState(false);
+  const [steamCmdSetupOpen, setSteamCmdSetupOpen] = useState(false);
+  const [localWorkshopOpen, setLocalWorkshopOpen] = useState(false);
+  const [localWorkshopItems, setLocalWorkshopItems] = useState<LocalWorkshopItem[]>([]);
+  const [localWorkshopSelected, setLocalWorkshopSelected] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [localWorkshopScanning, setLocalWorkshopScanning] = useState(false);
+  const [localWorkshopImporting, setLocalWorkshopImporting] = useState(false);
   const [collectionModFiles, setCollectionModFiles] = useState<CollectionModFile[]>([]);
   const [collectionDetail, setCollectionDetail] = useState<CollectionDetail | null>(null);
   const [collectionDetailLoading, setCollectionDetailLoading] = useState(false);
@@ -2276,15 +2388,15 @@ export default function App() {
   const [nexusLoginConfirming, setNexusLoginConfirming] = useState(false);
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const libraryTabRef = useRef(libraryTab);
+  libraryTabRef.current = libraryTab;
   const libraryKeptRef = useRef(false);
-  const collectionsKeptRef = useRef(false);
   const friendsKeptRef = useRef(false);
   const browseKeptRef = useRef(false);
   const downloadsKeptRef = useRef(false);
   const toolsKeptRef = useRef(false);
   const settingsKeptRef = useRef(false);
   if (tab === "library") libraryKeptRef.current = true;
-  if (tab === "collections") collectionsKeptRef.current = true;
   if (tab === "friends") friendsKeptRef.current = true;
   if (tab === "browse") browseKeptRef.current = true;
   if (tab === "downloads") downloadsKeptRef.current = true;
@@ -2306,6 +2418,9 @@ export default function App() {
   const navBusyRef = useRef(false);
   const skipHistoryPushRef = useRef(false);
   const [navCanBack, setNavCanBack] = useState(false);
+  const [navCanForward, setNavCanForward] = useState(false);
+  const [friendsHomeSignal, setFriendsHomeSignal] = useState(0);
+  const browseLastAutoKeyRef = useRef<string | null>(null);
   const browseReturnTabRef = useRef(browseReturnTab);
   browseReturnTabRef.current = browseReturnTab;
   const browseDetailRef = useRef(browseDetail);
@@ -2487,6 +2602,9 @@ export default function App() {
     setTsVersion("");
     setModioDetail(null);
     setModioFiles([]);
+    setSteamDetail(null);
+    setSteamCollectionDetail(null);
+    setRmDetail(null);
     clearModFiles();
     setCollectionModFiles([]);
     setCollectionDetail(null);
@@ -2540,6 +2658,7 @@ export default function App() {
     const library = libraryDetailRef.current;
     return {
       tab: navTab(),
+      libraryTab: libraryTabRef.current,
       browseReturnTab: browseReturnTabRef.current,
       browseDetail: detail
         ? detail.kind === "mod"
@@ -2552,8 +2671,9 @@ export default function App() {
     };
   }
 
-  function syncNavCanBack() {
+  function syncNavHistory() {
     setNavCanBack(navHistoryRef.current?.canBack() ?? false);
+    setNavCanForward(navHistoryRef.current?.canForward() ?? false);
   }
 
   function pushNavTarget(next: NavEntry) {
@@ -2561,7 +2681,7 @@ export default function App() {
     if (!journal || skipHistoryPushRef.current) return;
     journal.replaceCurrent(captureNavEntry());
     journal.push(next);
-    syncNavCanBack();
+    syncNavHistory();
   }
 
   async function restoreNavEntry(entry: NavEntry) {
@@ -2581,6 +2701,14 @@ export default function App() {
 
       if (entry.tab !== tabRef.current) {
         setTabState(entry.tab);
+      }
+
+      if (entry.libraryTab) {
+        setLibraryTab(entry.libraryTab);
+      } else if (entry.savedDetailId) {
+        setLibraryTab("collections");
+      } else if (entry.tab === "library" && !entry.libraryDetail) {
+        setLibraryTab("games");
       }
 
       if (entry.libraryDetail) {
@@ -2626,7 +2754,7 @@ export default function App() {
     if (!journal) return;
     const entry = journal.back();
     if (!entry) return;
-    syncNavCanBack();
+    syncNavHistory();
     await restoreNavEntry(entry);
   }
 
@@ -2636,7 +2764,7 @@ export default function App() {
     if (!journal) return;
     const entry = journal.forward();
     if (!entry) return;
-    syncNavCanBack();
+    syncNavHistory();
     await restoreNavEntry(entry);
   }
 
@@ -2911,7 +3039,11 @@ export default function App() {
       setCatalogLookupBusy(false);
       return;
     }
-    const requests = games.map((g) => ({ id: g.id, title: g.title }));
+    const requests = games.map((g) => ({
+      id: g.id,
+      title: g.title,
+      install_path: g.install_path ?? null,
+    }));
     const gen = ++catalogEnrichGen.current;
     setCatalogLookupBusy(true);
     void (async () => {
@@ -3381,16 +3513,11 @@ export default function App() {
       suggestions?: Record<string, CatalogSuggestion | null | undefined>,
     ) => {
       const requests = catalogCoverRequests(found, managedList, suggestions).filter(
-        (req) => {
-          const key = `${req.id}:${req.nexus_domain ?? ""}:${req.modio_game_id ?? ""}`;
-          return !coverAttemptedRef.current.has(key);
-        },
+        (req) => !coverAttemptedRef.current.has(catalogCoverRequestKey(req)),
       );
       if (requests.length === 0) return;
       for (const req of requests) {
-        coverAttemptedRef.current.add(
-          `${req.id}:${req.nexus_domain ?? ""}:${req.modio_game_id ?? ""}`,
-        );
+        coverAttemptedRef.current.add(catalogCoverRequestKey(req));
       }
       try {
         const hits = await api.resolveCatalogCovers(requests);
@@ -3525,6 +3652,75 @@ export default function App() {
     [queueLibraryCatalogCover],
   );
 
+  const librarySavedCollectionCounts = useMemo(() => {
+    if (savedCollections.length === 0 || librarySections.length === 0) return {};
+    const counts: Record<string, number> = {};
+    for (const sec of librarySections) {
+      for (const g of sec.games) {
+        const domain = g.nexus_domain?.toLowerCase() ?? null;
+        const pluginId = g.plugin_id?.toLowerCase() ?? null;
+        const titleNorm = g.title.trim().toLowerCase();
+        let n = 0;
+        for (const entry of savedCollections) {
+          const h = entry.game;
+          if (
+            (domain && h.nexus_domain && h.nexus_domain.toLowerCase() === domain) ||
+            (pluginId && h.plugin_id && h.plugin_id.toLowerCase() === pluginId) ||
+            (h.title && h.title.trim().toLowerCase() === titleNorm)
+          ) {
+            n += 1;
+          }
+        }
+        if (n > 0) counts[g.id] = n;
+      }
+    }
+    return counts;
+  }, [librarySections, savedCollections]);
+
+  const updateLibraryGameFlag = useCallback(
+    (game: LibraryGame, patch: { favorite?: boolean; hidden?: boolean }) => {
+      setLibrarySections((prev) =>
+        prev.map((sec) => ({
+          ...sec,
+          games: sec.games.map((g) =>
+            g.id === game.id
+              ? {
+                  ...g,
+                  is_favorite: patch.favorite ?? g.is_favorite,
+                  is_hidden: patch.hidden ?? g.is_hidden,
+                }
+              : g,
+          ),
+        })),
+      );
+      setInstallModalGame((prev) =>
+        prev && prev.id === game.id
+          ? {
+              ...prev,
+              is_favorite: patch.favorite ?? prev.is_favorite,
+              is_hidden: patch.hidden ?? prev.is_hidden,
+            }
+          : prev,
+      );
+      void api.setLibraryGameOverride(game.id, patch).catch((e) => setError(String(e)));
+    },
+    [setError],
+  );
+
+  const handleToggleLibraryFavorite = useCallback(
+    (game: LibraryGame, next: boolean) => {
+      updateLibraryGameFlag(game, { favorite: next });
+    },
+    [updateLibraryGameFlag],
+  );
+
+  const handleToggleLibraryHidden = useCallback(
+    (game: LibraryGame, next: boolean) => {
+      updateLibraryGameFlag(game, { hidden: next });
+    },
+    [updateLibraryGameFlag],
+  );
+
   const refreshSteamSync = useCallback(async () => {
     try {
       const status = await api.getSteamSyncStatus();
@@ -3538,6 +3734,39 @@ export default function App() {
   useEffect(() => {
     void refreshSteamSync();
   }, [refreshSteamSync]);
+
+  const refreshSteamCmdStatus = useCallback(async () => {
+    try {
+      const status = await api.checkSteamcmdStatus();
+      setSteamCmdStatus(status);
+      if (status.source === "custom" && status.path) {
+        setSteamCmdPathInput(status.path);
+      }
+    } catch (e) {
+      console.warn("check_steamcmd_status failed", e);
+    }
+  }, []);
+
+  const steamWorkshopBackfillStartedRef = useRef(false);
+  useEffect(() => {
+    if (steamWorkshopBackfillStartedRef.current || managed.length === 0) return;
+    if (!managed.some((g) => !g.steam_workshop_app_id)) return;
+    steamWorkshopBackfillStartedRef.current = true;
+    void api
+      .backfillSteamWorkshopCatalogs()
+      .then((updated) => {
+        startTransition(() => {
+          setManaged((prev) => (sameSnapshot(prev, updated) ? prev : updated));
+        });
+      })
+      .catch((e) => {
+        console.warn("backfill_steam_workshop_catalogs failed", e);
+      });
+  }, [managed]);
+
+  useEffect(() => {
+    void refreshSteamCmdStatus();
+  }, [refreshSteamCmdStatus]);
 
   const scanInFlightRef = useRef<Promise<void> | null>(null);
 
@@ -3861,17 +4090,22 @@ export default function App() {
     browseDetailScrollRef.current?.scrollTo(0, 0);
   }, [browseDetail]);
 
-  const libraryShellKey = libraryDetail ? `game:${libraryDetail.game.id}` : "library-home";
-  const collectionsViewKey = savedDetail
-    ? `saved:${savedDetail.entry.id}`
-    : "saved-list";
+  const collectionsActive =
+    tab === "library" && libraryDetail == null && libraryTab === "collections";
+  const libraryShellKey = libraryDetail
+    ? `game:${libraryDetail.game.id}`
+    : libraryTab === "collections" && savedDetail
+      ? `saved:${savedDetail.entry.id}`
+      : "library-home";
   const browseChromeReady =
     browseDetail == null && browseViewSettled === "browse-results";
   const showBrowseGrid = useReveal(
     browseResultsVisible && browseChromeReady && !browseResultsPending,
   );
   const showLibraryHome = useReveal(
-    libraryShellSettled === "library-home" && libraryListsReady,
+    libraryShellSettled === "library-home" &&
+      libraryTab === "games" &&
+      libraryListsReady,
   );
   const showMods = useReveal(
     libraryDetail != null &&
@@ -3880,11 +4114,13 @@ export default function App() {
       modsReadyGameId === activeGame.id,
   );
   const showCollectionsList = useReveal(
-    collectionsViewSettled === "saved-list" && savedCollectionsReady,
+    libraryShellSettled === "library-home" &&
+      libraryTab === "collections" &&
+      savedCollectionsReady,
   );
   const showSavedMods = useReveal(
     savedDetail != null &&
-      collectionsViewSettled === collectionsViewKey &&
+      libraryShellSettled === libraryShellKey &&
       !savedDetailPending,
   );
   const showGameSavedMods = useReveal(
@@ -4333,13 +4569,13 @@ export default function App() {
 
   useEffect(() => {
     navHistoryRef.current = new AppNavHistory(captureNavEntry());
-    syncNavCanBack();
+    syncNavHistory();
   }, []);
 
   useEffect(() => {
     if (skipHistoryPushRef.current || navBusyRef.current) return;
     navHistoryRef.current?.replaceCurrent(captureNavEntry());
-    syncNavCanBack();
+    syncNavHistory();
   }, [tab, browseDetail, browseReturnTab, libraryDetail, gameSavedDetail, savedDetail]);
 
   useEffect(() => {
@@ -5727,6 +5963,8 @@ export default function App() {
         ...managedArt(game),
         thunderstoreCommunity: suggestion?.thunderstore_community ?? null,
         modioGameId: suggestion?.modio_game_id ?? null,
+        steamWorkshopAppId: suggestion?.steam_workshop_app_id ?? null,
+        raftmoddingEnabled: suggestion?.raftmodding_enabled ? true : null,
       });
       const list = await refreshManaged();
       const managedGame = list.find((g) => g.id === game.id);
@@ -5771,7 +6009,7 @@ export default function App() {
     const gen = ++catalogSuggestGen.current;
     void (async () => {
       try {
-        const s = await api.suggestCatalogIds(game.title);
+        const s = await api.suggestCatalogIds(game.title, game.install_path ?? null);
         if (catalogSuggestGen.current !== gen) {
           return;
         }
@@ -5827,6 +6065,7 @@ export default function App() {
         projectName,
         thunderstoreCommunity: suggestion!.thunderstore_community ?? null,
         modioGameId: suggestion!.modio_game_id ?? null,
+        steamWorkshopAppId: suggestion!.steam_workshop_app_id ?? null,
       });
       const list = await refreshManaged();
       const managedGame = list.find((g) => g.id === game.id);
@@ -5859,6 +6098,7 @@ export default function App() {
         ...managedArt(game),
         thunderstoreCommunity: suggestion!.thunderstore_community ?? null,
         modioGameId: suggestion!.modio_game_id ?? null,
+        steamWorkshopAppId: suggestion!.steam_workshop_app_id ?? null,
       });
       const list = await refreshManaged();
       const managedGame = list.find((g) => g.id === game.id);
@@ -5879,10 +6119,11 @@ export default function App() {
     if (
       !values.nexusDomain &&
       !values.thunderstoreCommunity &&
-      values.modioGameId == null
+      values.modioGameId == null &&
+      values.steamWorkshopAppId == null
     ) {
       setError(
-        "Enter a Nexus Mods domain, Thunderstore community, and/or mod.io game ID.",
+        "Enter a Nexus Mods domain, Thunderstore community, mod.io game ID, and/or Steam Workshop App ID.",
       );
       return;
     }
@@ -5898,6 +6139,7 @@ export default function App() {
         projectName: engine === "unreal" ? values.projectName : null,
         thunderstoreCommunity: values.thunderstoreCommunity || null,
         modioGameId: values.modioGameId,
+        steamWorkshopAppId: values.steamWorkshopAppId ?? null,
       });
       closeCatalogMatchPrompt();
       const list = await refreshManaged();
@@ -5990,12 +6232,18 @@ export default function App() {
     await withBusy("Saving game settings…", async () => {
       const midRaw = modioGameIdEdit.trim();
       const modioGameId = midRaw ? Number.parseInt(midRaw, 10) : 0;
+      const steamRaw = steamAppIdEdit.trim();
+      const steamWorkshopAppId = steamRaw ? Number.parseInt(steamRaw, 10) : 0;
       const updated = await api.updateManagedGame({
         id: libraryDetail.game.id,
         nexusDomain: ueDomainEdit.trim() || null,
         projectName: ueProjectEdit.trim(),
         thunderstoreCommunity: tsCommunityEdit.trim() || null,
         modioGameId: Number.isFinite(modioGameId) ? modioGameId : 0,
+        steamWorkshopAppId: Number.isFinite(steamWorkshopAppId)
+          ? steamWorkshopAppId
+          : 0,
+        raftmoddingEnabled: raftmoddingEdit,
       });
       setLibraryDetail({ ...libraryDetail, game: updated });
       await refreshManaged();
@@ -6018,11 +6266,33 @@ export default function App() {
 
   browseOptsRef.current = browseOpts;
 
-  useEffect(() => {
-    if (tab !== "browse" || !browseSearched) return;
-    void runSearch(browseMode, searchQuery, { ...browseOpts, offset: 0 });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceFilter]);
+  const browseAutoKey = useMemo(() => {
+    if (!activeGame) return null;
+    const clampedFilter = clampCatalogSourceFilter(sourceFilter, activeGame, browseMode);
+    return JSON.stringify({
+      gameId: activeGame.id,
+      mode: browseMode,
+      sourceFilter: clampedFilter,
+      sort: browseSort,
+      category: browseCategory || null,
+      version: browseVersion || null,
+      author: browseAuthor || null,
+      tagsInclude: browseOpts.tagsInclude,
+      tagsExclude: browseOpts.tagsExclude,
+      adultContent: settings?.adult_content ?? true,
+    });
+  }, [
+    activeGame,
+    browseMode,
+    sourceFilter,
+    browseSort,
+    browseCategory,
+    browseVersion,
+    browseAuthor,
+    browseOpts.tagsInclude,
+    browseOpts.tagsExclude,
+    settings?.adult_content,
+  ]);
 
   useEffect(() => {
     if (tab !== "browse") return;
@@ -6033,28 +6303,27 @@ export default function App() {
   }, [tab]);
 
   useEffect(() => {
-    if (!activeGame || browseSearched) return;
-    const filter = clampCatalogSourceFilter(sourceFilter, activeGame, browseMode);
-    if (filter !== sourceFilter) {
-      setSourceFilter(filter);
+    if (!activeGame || !browseAutoKey) return;
+    const supportsCollections = Boolean(
+      activeGame.nexus_domain ||
+        activeGame.thunderstore_community ||
+        (activeGame.steam_workshop_app_id && activeGame.steam_workshop_app_id > 0),
+    );
+    if (browseMode === "collections" && !supportsCollections) {
+      setBrowseMode("mods");
       return;
     }
-    void runSearch(
-      browseMode,
-      "",
-      {
-        sort: browseSort,
-        category: null,
-        tagsInclude: [],
-        tagsExclude: [],
-        gameVersion: null,
-        offset: 0,
-      },
-      false,
-      true,
-    );
+    const clampedFilter = clampCatalogSourceFilter(sourceFilter, activeGame, browseMode);
+    if (clampedFilter !== sourceFilter) {
+      setSourceFilter(clampedFilter);
+      return;
+    }
+    if (browseSearched && browseLastAutoKeyRef.current === browseAutoKey) return;
+    browseLastAutoKeyRef.current = browseAutoKey;
+    const silent = tab !== "browse";
+    void runSearch(browseMode, searchQuery, { ...browseOpts, offset: 0 }, false, silent);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeGame?.id, browseSearched, sourceFilter]);
+  }, [activeGame?.id, browseAutoKey, browseMode, sourceFilter, browseSearched, tab]);
 
   const activeTagCount = useMemo(
     () => Object.keys(browseTags).length,
@@ -6104,15 +6373,19 @@ export default function App() {
     const hasNexus = Boolean(activeGame.nexus_domain);
     const hasTs = Boolean(activeGame.thunderstore_community);
     const hasModio = Boolean(activeGame.modio_game_id);
-    if (mode === "collections" && !hasNexus && !hasTs) {
+    const hasSteam = Boolean(
+      activeGame.steam_workshop_app_id && activeGame.steam_workshop_app_id > 0,
+    );
+    const hasRaftmodding = Boolean(activeGame.raftmodding_enabled);
+    if (mode === "collections" && !hasNexus && !hasTs && !hasSteam) {
       reportSearchError(
-        "Collections require a Nexus Mods domain or Thunderstore community for this game.",
+        "Collections require a Nexus Mods domain, Thunderstore community, or Steam App ID for this game.",
       );
       return;
     }
-    if (mode === "mods" && !hasNexus && !hasTs && !hasModio) {
+    if (mode === "mods" && !hasNexus && !hasTs && !hasModio && !hasSteam && !hasRaftmodding) {
       reportSearchError(
-        "Set a Nexus domain, Thunderstore community, and/or mod.io game ID for this game.",
+        "Set a Nexus domain, Thunderstore community, mod.io game ID, Steam App ID, or RaftModding for this game.",
       );
       return;
     }
@@ -6137,6 +6410,8 @@ export default function App() {
         return;
       }
       browseLoadingMoreRef.current = true;
+    } else if (browseAutoKey) {
+      browseLastAutoKeyRef.current = browseAutoKey;
     }
 
     const requestId = ++browseRequestIdRef.current;
@@ -6240,7 +6515,9 @@ export default function App() {
             const page = await api.searchCollectionCatalog(activeGame.id, query, {
               ...requestOpts,
               sourceFilter:
-                sourceFilter === "modio" ? "all" : sourceFilter,
+                sourceFilter === "modio" || sourceFilter === "raftmodding"
+                  ? "all"
+                  : sourceFilter,
             });
             if (requestId !== browseRequestIdRef.current) return;
             browsePrefetchErrorRef.current = null;
@@ -6288,7 +6565,10 @@ export default function App() {
       } else {
         const page = await api.searchCollectionCatalog(activeGame.id, query, {
           ...requestOpts,
-          sourceFilter: sourceFilter === "modio" ? "all" : sourceFilter,
+          sourceFilter:
+            sourceFilter === "modio" || sourceFilter === "raftmodding"
+              ? "all"
+              : sourceFilter,
         });
         if (requestId !== browseRequestIdRef.current) return;
         startTransition(() => {
@@ -6416,15 +6696,7 @@ export default function App() {
   }
 
   function cycleBrowseTag(tag: string) {
-    const tags = setTagInMap(browseTags, tag);
-    setBrowseTags(tags);
-    const { tagsInclude, tagsExclude } = tagListsFromMap(tags);
-    runSearch(browseMode, searchQuery, {
-      ...browseOpts,
-      tagsInclude,
-      tagsExclude,
-      offset: 0,
-    });
+    setBrowseTags(setTagInMap(browseTags, tag));
   }
 
   const hideNsfw = settings?.adult_content === false;
@@ -6437,10 +6709,6 @@ export default function App() {
     try {
       await api.setAdultContent(nextAdultContent);
       await refreshSettings();
-      await runSearch(browseMode, searchQuery, {
-        ...browseOpts,
-        offset: 0,
-      });
     } catch (err) {
       await refreshSettings();
       setError(String(err));
@@ -6455,15 +6723,6 @@ export default function App() {
     setBrowseTags({});
     setTagQuery("");
     setTagsOpen(false);
-    runSearch(browseMode, searchQuery, {
-      ...browseOpts,
-      category: null,
-      gameVersion: null,
-      author: null,
-      tagsInclude: [],
-      tagsExclude: [],
-      offset: 0,
-    });
   }
 
   function applyBrowseAuthor(raw: string) {
@@ -6475,11 +6734,6 @@ export default function App() {
     if (author && sourceFilter === "modio" && activeGame) {
       setSourceFilter(clampCatalogSourceFilter("all", activeGame, "mods"));
     }
-    void runSearch(browseMode, searchQuery, {
-      ...browseOpts,
-      author: author || null,
-      offset: 0,
-    });
   }
 
   function browseByAuthor(
@@ -6550,6 +6804,9 @@ export default function App() {
     setCollectionFilesLoading(false);
     setModioDetail(null);
     setModioFiles([]);
+    setSteamDetail(null);
+    setSteamCollectionDetail(null);
+    setRmDetail(null);
     clearModFiles();
     const hitId = hit.id;
     const patchBrowseHit = (enrich: (current: CatalogHit) => CatalogHit) => {
@@ -6610,6 +6867,71 @@ export default function App() {
       }
       return;
     }
+    if (hit.source === "steam") {
+      if (hit.steam_published_file_id == null) {
+        setModDetailLoading(false);
+        setModFilesLoading(false);
+        return;
+      }
+      try {
+        await withBusy("Loading Steam Workshop item…", async () => {
+          const detail = await api.getSteamWorkshopMod(hit.steam_published_file_id!);
+          if (detailReq !== browseDetailReqRef.current) return;
+          setSteamDetail(detail);
+          patchBrowseHit((current) => ({
+            ...current,
+            name: detail.title || current.name,
+            summary: detail.short_description ?? current.summary,
+            picture_url: detail.preview_url ?? current.picture_url,
+            author: detail.author ?? current.author,
+            downloads: detail.subscriptions || current.downloads,
+            endorsements: detail.favorited || current.endorsements,
+            tags: detail.tags.length > 0 ? detail.tags : current.tags,
+            steam_app_id: detail.app_id || current.steam_app_id,
+            steam_time_updated: detail.time_updated || current.steam_time_updated,
+            steam_file_size: detail.file_size || current.steam_file_size,
+          }));
+        });
+      } finally {
+        if (detailReq === browseDetailReqRef.current) {
+          setModDetailLoading(false);
+          setModFilesLoading(false);
+        }
+      }
+      return;
+    }
+    if (hit.source === "raftmodding") {
+      const slug = hit.raftmodding_mod_id?.trim();
+      if (!slug) {
+        setModDetailLoading(false);
+        setModFilesLoading(false);
+        return;
+      }
+      try {
+        await withBusy("Loading RaftModding mod…", async () => {
+          const detail = await api.getRaftmoddingMod(slug);
+          if (detailReq !== browseDetailReqRef.current) return;
+          setRmDetail(detail);
+          patchBrowseHit((current) => ({
+            ...current,
+            name: detail.title || current.name,
+            summary: detail.description || current.summary,
+            picture_url: detail.banner_image_url ?? detail.icon_image_url ?? current.picture_url,
+            author: detail.author || current.author,
+            downloads: detail.downloads || current.downloads,
+            category: detail.category || current.category,
+            latest_version: detail.latest_version ?? current.latest_version,
+            profile_url: detail.mod_url || current.profile_url,
+          }));
+        });
+      } finally {
+        if (detailReq === browseDetailReqRef.current) {
+          setModDetailLoading(false);
+          setModFilesLoading(false);
+        }
+      }
+      return;
+    }
     const domain = hit.domain_name || activeGame.nexus_domain;
     const modId = hit.mod_id;
     if (!modId) {
@@ -6651,7 +6973,7 @@ export default function App() {
 
   async function openCollectionMod(
     hit: CatalogHit,
-    returnTab: "collections" | "friends" | "library",
+    returnTab: "friends" | "library",
     targetGameId?: string | null,
   ) {
     const targetGame =
@@ -6796,6 +7118,28 @@ export default function App() {
     setCollectionDetailLoading(true);
     setCollectionFilesLoading(true);
     setTsDetail(null);
+    setSteamCollectionDetail(null);
+    if (collectionHitSource(hit) === "steam") {
+      const colId = hit.steam_collection_id ?? (Number(hit.slug) || null);
+      if (!colId) {
+        setCollectionDetailLoading(false);
+        setCollectionFilesLoading(false);
+        return;
+      }
+      try {
+        await withBusy("Loading Steam Workshop collection…", async () => {
+          const detail = await api.getSteamWorkshopCollection(colId);
+          if (detailReq !== browseDetailReqRef.current) return;
+          setSteamCollectionDetail(detail);
+        });
+      } finally {
+        if (detailReq === browseDetailReqRef.current) {
+          setCollectionDetailLoading(false);
+          setCollectionFilesLoading(false);
+        }
+      }
+      return;
+    }
     if (collectionHitSource(hit) === "thunderstore") {
       if (!hit.community || !hit.namespace || !hit.package_name) {
         setCollectionDetailLoading(false);
@@ -6911,6 +7255,38 @@ export default function App() {
             }
           }
         }
+      } else if (next.hit.source === "steam") {
+        if (!steamDetail && next.hit.steam_published_file_id != null) {
+          setModDetailLoading(true);
+          try {
+            await withBusy("Loading Steam Workshop item…", async () => {
+              const detail = await api.getSteamWorkshopMod(
+                next.hit.steam_published_file_id!,
+              );
+              if (detailReq !== browseDetailReqRef.current) return;
+              setSteamDetail(detail);
+            });
+          } finally {
+            if (detailReq === browseDetailReqRef.current) {
+              setModDetailLoading(false);
+            }
+          }
+        }
+      } else if (next.hit.source === "raftmodding") {
+        if (!rmDetail && next.hit.raftmodding_mod_id) {
+          setModDetailLoading(true);
+          try {
+            await withBusy("Loading RaftModding mod…", async () => {
+              const detail = await api.getRaftmoddingMod(next.hit.raftmodding_mod_id!);
+              if (detailReq !== browseDetailReqRef.current) return;
+              setRmDetail(detail);
+            });
+          } finally {
+            if (detailReq === browseDetailReqRef.current) {
+              setModDetailLoading(false);
+            }
+          }
+        }
       } else if (
         detailTab === "files" &&
         next.hit.mod_id &&
@@ -6954,6 +7330,24 @@ export default function App() {
           });
         } finally {
           if (detailReq === browseDetailReqRef.current) setModDetailLoading(false);
+        }
+      }
+    } else if (collectionHitSource(next.hit) === "steam") {
+      const colId = next.hit.steam_collection_id ?? (Number(next.hit.slug) || null);
+      if (!steamCollectionDetail && colId) {
+        setCollectionDetailLoading(true);
+        setCollectionFilesLoading(true);
+        try {
+          await withBusy("Loading Steam Workshop collection…", async () => {
+            const detail = await api.getSteamWorkshopCollection(colId);
+            if (detailReq !== browseDetailReqRef.current) return;
+            setSteamCollectionDetail(detail);
+          });
+        } finally {
+          if (detailReq === browseDetailReqRef.current) {
+            setCollectionDetailLoading(false);
+            setCollectionFilesLoading(false);
+          }
         }
       }
     } else if (
@@ -7051,9 +7445,105 @@ export default function App() {
         ? String(game.modio_game_id)
         : "",
     );
+    setSteamAppIdEdit(
+      game.steam_workshop_app_id != null && game.steam_workshop_app_id > 0
+        ? String(game.steam_workshop_app_id)
+        : "",
+    );
+    setRaftmoddingEdit(Boolean(game.raftmodding_enabled));
     setTab("library");
     setActiveId(game.id);
     void loadGameInfo(game.nexus_domain);
+    try {
+      await api.setActiveGame(game.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function clearActiveGameCloseTimer() {
+    if (activeGameCloseTimerRef.current != null) {
+      window.clearTimeout(activeGameCloseTimerRef.current);
+      activeGameCloseTimerRef.current = null;
+    }
+  }
+
+  function openActiveGameSwitcher() {
+    if (managed.length === 0) return;
+    clearActiveGameCloseTimer();
+    const el = activeGameAnchorRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      setActiveGamePopoverPos({
+        left: rect.right + 10,
+        bottom: Math.max(12, window.innerHeight - rect.bottom),
+      });
+    }
+    setActiveGameSwitcherOpen(true);
+  }
+
+  function scheduleCloseActiveGameSwitcher() {
+    clearActiveGameCloseTimer();
+    activeGameCloseTimerRef.current = window.setTimeout(() => {
+      activeGameCloseTimerRef.current = null;
+      setActiveGameSwitcherOpen(false);
+    }, 160);
+  }
+
+  function closeActiveGameSwitcherNow() {
+    clearActiveGameCloseTimer();
+    setActiveGameSwitcherOpen(false);
+  }
+
+  useEffect(() => {
+    if (!activeGameSwitcherOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeActiveGameSwitcherNow();
+      }
+    };
+    const onResize = () => {
+      const el = activeGameAnchorRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      setActiveGamePopoverPos({
+        left: rect.right + 10,
+        bottom: Math.max(12, window.innerHeight - rect.bottom),
+      });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [activeGameSwitcherOpen]);
+
+  useEffect(() => () => clearActiveGameCloseTimer(), []);
+
+  async function switchActiveGame(game: ManagedGame) {
+    closeActiveGameSwitcherNow();
+    if (game.id === activeGame?.id) return;
+    setSourceFilter((prev) =>
+      clampCatalogSourceFilter(prev, game, browseMode),
+    );
+    setGameModal(null);
+    setGameSettingsMenuOpen(false);
+    setUeDomainEdit(game.nexus_domain);
+    setUeProjectEdit(game.project_name ?? "");
+    setTsCommunityEdit(game.thunderstore_community ?? "");
+    setModioGameIdEdit(
+      game.modio_game_id != null && game.modio_game_id > 0
+        ? String(game.modio_game_id)
+        : "",
+    );
+    setSteamAppIdEdit(
+      game.steam_workshop_app_id != null && game.steam_workshop_app_id > 0
+        ? String(game.steam_workshop_app_id)
+        : "",
+    );
+    setRaftmoddingEdit(Boolean(game.raftmodding_enabled));
+    setActiveId(game.id);
     try {
       await api.setActiveGame(game.id);
     } catch (e) {
@@ -7104,6 +7594,46 @@ export default function App() {
     setGameSavedDetailPending(false);
   }
 
+  async function installSteamWorkshopHit(hit: CatalogHit) {
+    if (!activeGame || hit.source !== "steam") return;
+    const appId =
+      hit.steam_app_id ??
+      steamDetail?.app_id ??
+      activeGame.steam_workshop_app_id;
+    const pubId = hit.steam_published_file_id;
+    if (!appId || !pubId) {
+      return;
+    }
+    const gameId = activeGame.id;
+    goToDownloadsOnInstall();
+    setBusy(`Installing ${hit.name}…`);
+    setError(null);
+    try {
+      await api.downloadSteamWorkshopMod({
+        gameId,
+        appId,
+        publishedFileId: pubId,
+        name: hit.name,
+        installDeps: false,
+      });
+      await refreshMods(gameId);
+      await refreshCollections(gameId);
+      await refreshDownloads();
+      void refreshMissingRequirements(gameId);
+      setNotice({ kind: "ok", message: `Installed ${hit.name}.` });
+    } catch (e) {
+      setError(String(e));
+      await refreshDownloads();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function installSteamWorkshopMod() {
+    if (browseDetail?.kind !== "mod") return;
+    await installSteamWorkshopHit(browseDetail.hit);
+  }
+
   async function installModioFile(fileId?: number | null, version?: string | null) {
     if (!activeGame || browseDetail?.kind !== "mod") return;
     const hit = browseDetail.hit;
@@ -7133,6 +7663,49 @@ export default function App() {
     } finally {
       setBusy(null);
     }
+  }
+
+  async function installRaftmoddingHit(
+    hit: CatalogHit,
+    versionId?: number | null,
+    version?: string | null,
+  ) {
+    if (!activeGame || hit.source !== "raftmodding") return;
+    const slug = hit.raftmodding_mod_id?.trim();
+    if (!slug) {
+      return;
+    }
+    const gameId = activeGame.id;
+    goToDownloadsOnInstall();
+    setBusy(`Installing ${hit.name}…`);
+    setError(null);
+    try {
+      await api.downloadRaftmoddingMod({
+        gameId,
+        modSlug: slug,
+        versionId: versionId ?? null,
+        name:
+          (browseDetail?.kind === "mod" && browseDetail.hit.id === hit.id
+            ? rmDetail?.title
+            : null) || hit.name,
+        version: version ?? null,
+      });
+      await refreshMods(gameId);
+      await refreshCollections(gameId);
+      await refreshDownloads();
+      void refreshMissingRequirements(gameId);
+      setNotice({ kind: "ok", message: `Installed ${hit.name}.` });
+    } catch (e) {
+      setError(String(e));
+      await refreshDownloads();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function installRaftmoddingVersion(versionId?: number | null, version?: string | null) {
+    if (browseDetail?.kind !== "mod") return;
+    await installRaftmoddingHit(browseDetail.hit, versionId, version);
   }
 
 
@@ -7224,7 +7797,16 @@ export default function App() {
   }
 
   async function quickInstallMod(hit: CatalogHit) {
-    if (!activeGame || hit.source !== "nexus" || hit.mod_id == null) return;
+    if (!activeGame) return;
+    if (hit.source === "steam") {
+      await installSteamWorkshopHit(hit);
+      return;
+    }
+    if (hit.source === "raftmodding") {
+      await installRaftmoddingHit(hit);
+      return;
+    }
+    if (hit.source !== "nexus" || hit.mod_id == null) return;
     const domain = hit.domain_name || activeGame.nexus_domain;
     setError(null);
     setBusy(`Finding main file for ${hit.name}…`);
@@ -7308,6 +7890,34 @@ export default function App() {
 
   async function installCollection(c: CollectionHit) {
     if (!activeGame) return;
+    if (collectionHitSource(c) === "steam") {
+      const appId = c.steam_app_id ?? activeGame.steam_workshop_app_id;
+      const collectionId = c.steam_collection_id;
+      if (!appId || !collectionId) return;
+      const gameId = activeGame.id;
+      goToDownloadsOnInstall();
+      setError(null);
+      try {
+        await api.downloadSteamWorkshopCollection({
+          gameId,
+          appId,
+          collectionId,
+        });
+        await refreshMods(gameId);
+        await refreshCollections(gameId);
+        await refreshDownloads();
+        setNotice({ kind: "ok", message: `Installed ${c.name}.` });
+      } catch (e) {
+        const msg = String(e);
+        if (!msg.includes("Cancelled") && !msg.includes("Paused")) {
+          setError(msg);
+        }
+        await refreshMods(gameId);
+        await refreshCollections(gameId);
+        await refreshDownloads();
+      }
+      return;
+    }
     if (collectionHitSource(c) === "thunderstore") {
       if (!c.community || !c.namespace || !c.package_name) return;
       setError(null);
@@ -7654,6 +8264,17 @@ export default function App() {
           return "synced";
         }
         return "error";
+      }
+      if (c.source === "steam" && c.steam_app_id && c.steam_collection_id) {
+        await api.downloadSteamWorkshopCollection({
+          gameId,
+          appId: c.steam_app_id,
+          collectionId: c.steam_collection_id,
+        });
+        await refreshMods(gameId);
+        await refreshCollections(gameId);
+        await refreshDownloads();
+        return "synced";
       }
       if (c.source === "nexus" && c.slug) {
         const detail = await api.getCollection({ slug: c.slug });
@@ -8365,7 +8986,9 @@ export default function App() {
     if (!opts?.skipHistoryPush) {
       pushNavTarget({
         ...captureNavEntry(),
-        tab: "collections",
+        tab: "library",
+        libraryTab: "collections",
+        libraryDetail: null,
         savedDetailId: id,
       });
     }
@@ -8468,7 +9091,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (tab !== "collections") return;
+    if (!collectionsActive) return;
     const requests = collectionCatalogCoverRequests(
       savedCollectionGameGroups,
       gamePlugins,
@@ -8500,11 +9123,11 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [tab, savedCollectionGameGroups, gamePlugins, detected]);
+  }, [collectionsActive, savedCollectionGameGroups, gamePlugins, detected]);
 
   const visibleCollectionGroupCount = useChunkedCount(
     savedCollectionGameGroups.length,
-    { initial: 16, step: 16, active: tab === "collections" && !savedDetail },
+    { initial: 16, step: 16, active: collectionsActive && !savedDetail },
   );
 
   const refreshCollectionsPageMeta = useCallback(
@@ -8645,7 +9268,7 @@ export default function App() {
   );
 
   useNavSettledEffect(
-    tab === "collections",
+    collectionsActive,
     savedCollectionsReady ? 150 : 0,
     () => {
       void refreshSavedCollections(false);
@@ -8655,7 +9278,7 @@ export default function App() {
   );
 
   useNavSettledEffect(
-    tab === "collections",
+    collectionsActive,
     150,
     () => {
       void refreshCollectionsPageMeta(false);
@@ -8686,7 +9309,7 @@ export default function App() {
       savedDetail.entry.code,
       savedDetail.entry.name,
     );
-    if (tab === "collections") void refreshCollectionsPageMeta();
+    if (collectionsActive) void refreshCollectionsPageMeta();
   }
 
   async function retryCollectionIssues(
@@ -8812,7 +9435,7 @@ export default function App() {
       await refreshMods(activeGame.id);
       await refreshCollections(activeGame.id);
       if (modsCollectionFilter === c.id) setModsCollectionFilter("");
-      if (tab === "collections") await refreshCollectionsPageMeta();
+      if (collectionsActive) await refreshCollectionsPageMeta();
     });
   }
 
@@ -8834,7 +9457,7 @@ export default function App() {
         setModsCollectionFilter("");
       }
     }
-    if (tab === "collections") {
+    if (collectionsActive) {
       await refreshCollectionsPageMeta();
     }
   }
@@ -9361,6 +9984,119 @@ export default function App() {
       );
     } catch (e) {
       setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function openSteamModRequirements(
+    appId: number,
+    publishedFileId: number,
+    name: string,
+  ) {
+    if (!activeGame) return;
+    setBusy("Checking requirements…");
+    setError(null);
+    try {
+      setRequirementsModal(
+        await api.steamModRequirements({
+          gameId: activeGame.id,
+          appId,
+          publishedFileId,
+          name,
+        }),
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function queueSelectedSteamRequirements(rows: SteamRequirementDownload[]) {
+    if (!activeGame || rows.length === 0) return;
+    const gameId = activeGame.id;
+    setRequirementsModal(null);
+    goToDownloadsOnInstall();
+    setError(null);
+    try {
+      for (const row of rows) {
+        setBusy(`Installing ${row.name}…`);
+        await api.downloadSteamWorkshopMod({
+          gameId,
+          appId: row.app_id,
+          publishedFileId: row.published_file_id,
+          name: row.name,
+          installDeps: false,
+        });
+      }
+      await refreshMods(gameId);
+      await refreshCollections(gameId);
+      await refreshDownloads();
+      void refreshMissingRequirements(gameId);
+      setNotice({
+        kind: "ok",
+        message: `Installed ${rows.length} Steam Workshop requirement${rows.length === 1 ? "" : "s"}.`,
+      });
+    } catch (e) {
+      setError(String(e));
+      await refreshMods(gameId);
+      await refreshDownloads();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function openRaftmoddingModRequirements(modSlug: string, name: string) {
+    if (!activeGame) return;
+    setBusy("Checking requirements…");
+    setError(null);
+    try {
+      setRequirementsModal(
+        await api.raftmoddingModRequirements({
+          gameId: activeGame.id,
+          modSlug,
+          name,
+        }),
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function queueSelectedRaftmoddingRequirements(
+    rows: RaftmoddingRequirementDownload[],
+  ) {
+    if (!activeGame || rows.length === 0) return;
+    const gameId = activeGame.id;
+    setRequirementsModal(null);
+    goToDownloadsOnInstall();
+    setError(null);
+    try {
+      for (const row of rows) {
+        setBusy(`Installing ${row.name}…`);
+        await api.downloadRaftmoddingMod({
+          gameId,
+          modSlug: row.mod_slug,
+          versionId: null,
+          name: row.name,
+          version: null,
+        });
+      }
+      await refreshMods(gameId);
+      await refreshCollections(gameId);
+      await refreshDownloads();
+      void refreshMissingRequirements(gameId);
+      setNotice({
+        kind: "ok",
+        message: `Installed ${rows.length} RaftModding requirement${rows.length === 1 ? "" : "s"}.`,
+      });
+    } catch (e) {
+      setError(String(e));
+      await refreshMods(gameId);
+      await refreshDownloads();
     } finally {
       setBusy(null);
     }
@@ -10124,6 +10860,19 @@ export default function App() {
           imageSrc={gameCoverSrc(g)}
           active={g.id === activeGame?.id}
           badge={badge}
+          coverMarks={configuredCatalogMarks(g)}
+          hoverLabel="Activate"
+          coverTopRight={
+            <button
+              type="button"
+              className="media-cover-dismiss"
+              title={`Unmanage ${g.title}`}
+              aria-label={`Unmanage ${g.title}`}
+              onClick={() => openUnmanageModal(g)}
+            >
+              <FontAwesomeIcon icon={faXmark} aria-hidden="true" />
+            </button>
+          }
           overlay={
             health?.status === "missing"
               ? g.install_path
@@ -10219,19 +10968,51 @@ export default function App() {
     void refreshDownloads();
   }
 
-  const navItems: [Tab, string][] = !settings
+  function goPageHome(targetTab: Tab) {
+    if (!setupCompleteRef.current && targetTab !== "setup") return;
+    if (tabRef.current !== targetTab) {
+      setTab(targetTab);
+    }
+    if (targetTab === "library") {
+      closeLibraryDetail();
+      savedOpenRef.current += 1;
+      setSavedDetail(null);
+      setSavedDetailPending(false);
+      libraryHomeScrollRef.current?.scrollTo(0, 0);
+      return;
+    }
+    if (targetTab === "browse") {
+      closeBrowseDetail();
+      scrollBrowseHome();
+      return;
+    }
+    if (targetTab === "friends") {
+      setFriendsHomeSignal((n) => n + 1);
+      mainScrollRef.current?.scrollTo(0, 0);
+      return;
+    }
+    mainScrollRef.current?.scrollTo(0, 0);
+  }
+
+  type SidebarNavItem = [Tab, string, IconDefinition];
+  const primaryNavItems: SidebarNavItem[] = !settings
     ? []
     : settings.initial_setup_complete
       ? [
-          ["library", "Library"],
-          ["collections", "Collections"],
-          ["friends", "Friends"],
-          ["browse", "Browse"],
-          ["downloads", "Downloads"],
-          ...(settings.platform_linux ? [["tools", "Tools"] as [Tab, string]] : []),
-          ["settings", "Settings"],
+          ["library", "Library", faGamepad],
+          ["browse", "Browse", faCompass],
+          ["friends", "Friends", faUsers],
         ]
-      : [["setup", "Setup"]];
+      : [["setup", "Setup", faSliders]];
+  const secondaryNavItems: SidebarNavItem[] =
+    settings && settings.initial_setup_complete
+      ? [
+          ["settings", "Settings", faGear],
+          ...(settings.platform_linux
+            ? ([["tools", "Tools", faWrench]] as SidebarNavItem[])
+            : []),
+        ]
+      : [];
   const nexusSignInBlocked = Boolean(assistQueue && !assistQueue.cancelled);
   const canFinishSetup = setupCanFinish(
     Boolean(settings?.has_api_key),
@@ -10317,6 +11098,56 @@ export default function App() {
           }
         })();
       }}
+      steamCmdStatus={steamCmdStatus}
+      steamCmdPathInput={steamCmdPathInput}
+      onSteamCmdPathInput={setSteamCmdPathInput}
+      steamCmdBusy={steamCmdBusy}
+      onOpenSteamCmdSetup={() => setSteamCmdSetupOpen(true)}
+      onLogoutSteamCmd={() => {
+        void (async () => {
+          setSteamCmdBusy(true);
+          setError(null);
+          try {
+            const status = await api.steamcmdLogout();
+            setSteamCmdStatus(status);
+            setNotice({ kind: "ok", message: "Signed out of SteamCMD." });
+          } catch (e) {
+            setError(String(e));
+          } finally {
+            setSteamCmdBusy(false);
+          }
+        })();
+      }}
+      onInstallSteamCmd={() => {
+        void (async () => {
+          setSteamCmdBusy(true);
+          setError(null);
+          try {
+            const status = await api.installSteamcmd();
+            setSteamCmdStatus(status);
+            setNotice({ kind: "ok", message: "SteamCMD installed." });
+          } catch (e) {
+            setError(String(e));
+          } finally {
+            setSteamCmdBusy(false);
+          }
+        })();
+      }}
+      onSaveSteamCmdPath={(path) => {
+        void (async () => {
+          setSteamCmdBusy(true);
+          setError(null);
+          try {
+            const status = await api.setSteamcmdPath(path);
+            setSteamCmdStatus(status);
+            setNotice({ kind: "ok", message: "SteamCMD path updated." });
+          } catch (e) {
+            setError(String(e));
+          } finally {
+            setSteamCmdBusy(false);
+          }
+        })();
+      }}
     />
   );
 
@@ -10331,7 +11162,7 @@ export default function App() {
 
   return (
     <div
-      className="app"
+      className={activeGameCoverSrc ? "app has-game-backdrop" : "app"}
       style={
         activeGameCoverSrc
           ? ({
@@ -10346,105 +11177,214 @@ export default function App() {
       <aside className="sidebar">
         <div className="sidebar-scroll">
         <div className="sidebar-top">
-          <div
-            className="brand"
-            style={{ "--brand-mask": `url("${appLogo}")` } as CSSProperties}
-          >
-            <img className="brand-mark" src={appLogo} alt="Emperor Mod Manager" />
-          </div>
-          <Collapse show={navCanBack} className="sidebar-history">
-            <div className="sidebar-history-inner">
-              <button
-                type="button"
-                className="sidebar-back"
-                onClick={() => void navBack()}
-              >
-                ← Back
-              </button>
+          <div className="sidebar-brand">
+            <div
+              className="brand sidebar-brand-logo"
+              style={{ "--brand-mask": `url("${appLogo}")` } as CSSProperties}
+            >
+              <img className="brand-mark" src={appLogo} alt="" aria-hidden="true" />
             </div>
-          </Collapse>
+            <div className="sidebar-brand-copy">
+              <span className="sidebar-brand-title">Emperor</span>
+              <span className="sidebar-brand-subtitle">Mod manager</span>
+            </div>
+          </div>
+          <div className="sidebar-history-bar" role="group" aria-label="Navigation history">
+            <button
+              type="button"
+              className="sidebar-history-btn"
+              aria-label="Back"
+              title="Back"
+              disabled={!navCanBack}
+              onClick={() => void navBack()}
+            >
+              <FontAwesomeIcon icon={faArrowLeft} fixedWidth aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="sidebar-history-btn"
+              aria-label="Forward"
+              title="Forward"
+              disabled={!navCanForward}
+              onClick={() => void navForward()}
+            >
+              <FontAwesomeIcon icon={faArrowRight} fixedWidth aria-hidden="true" />
+            </button>
+          </div>
         </div>
         <NavGroup>
-          {navItems.map(([id, label]) => (
-            <NavTab
+          {primaryNavItems.map(([id, label, icon]) => (
+            <div
               key={id}
-              layoutId="sidebar-nav"
-              active={tab === id}
-              onClick={() => {
-                setTab(id);
-                if (id === "collections") {
-                  savedOpenRef.current += 1;
-                  setSavedDetail(null);
-                  setSavedDetailPending(false);
-                }
-              }}
+              className={
+                tab === id ? "sidebar-nav-item is-active" : "sidebar-nav-item"
+              }
             >
-              {label}
-            </NavTab>
+              <NavTab
+                layoutId="sidebar-nav"
+                active={tab === id}
+                onClick={() => setTab(id)}
+              >
+                <FontAwesomeIcon
+                  icon={icon}
+                  fixedWidth
+                  className="sidebar-nav-icon"
+                  aria-hidden="true"
+                />
+                <span>{label}</span>
+              </NavTab>
+              <button
+                type="button"
+                className="sidebar-nav-home"
+                aria-label={`${label} home`}
+                title={`Go to ${label} home`}
+                onClick={() => goPageHome(id)}
+              >
+                <FontAwesomeIcon icon={faHouse} fixedWidth aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+          {secondaryNavItems.length > 0 ? (
+            <div className="sidebar-nav-gap" aria-hidden="true" />
+          ) : null}
+          {secondaryNavItems.map(([id, label, icon]) => (
+            <div
+              key={id}
+              className={
+                tab === id ? "sidebar-nav-item is-active" : "sidebar-nav-item"
+              }
+            >
+              <NavTab
+                layoutId="sidebar-nav"
+                active={tab === id}
+                onClick={() => setTab(id)}
+              >
+                <FontAwesomeIcon
+                  icon={icon}
+                  fixedWidth
+                  className="sidebar-nav-icon"
+                  aria-hidden="true"
+                />
+                <span>{label}</span>
+              </NavTab>
+              <button
+                type="button"
+                className="sidebar-nav-home"
+                aria-label={`${label} home`}
+                title={`Go to ${label} home`}
+                onClick={() => goPageHome(id)}
+              >
+                <FontAwesomeIcon icon={faHouse} fixedWidth aria-hidden="true" />
+              </button>
+            </div>
           ))}
         </NavGroup>
         <div className="sidebar-bottom">
           {activeGame ? (
-            <div className="active-game">
-              <span>Active</span>
+            <div
+              ref={activeGameAnchorRef}
+              className={
+                managed.length > 0
+                  ? activeGameSwitcherOpen
+                    ? "active-game is-switchable is-open"
+                    : "active-game is-switchable"
+                  : "active-game"
+              }
+              tabIndex={managed.length > 0 ? 0 : undefined}
+              role={managed.length > 0 ? "button" : undefined}
+              aria-haspopup={managed.length > 0 ? "dialog" : undefined}
+              aria-expanded={managed.length > 0 ? activeGameSwitcherOpen : undefined}
+              aria-label={
+                managed.length > 0
+                  ? `Active game: ${activeGame.title}. Hover or press to switch managed game.`
+                  : undefined
+              }
+              onMouseEnter={openActiveGameSwitcher}
+              onMouseLeave={scheduleCloseActiveGameSwitcher}
+              onFocus={openActiveGameSwitcher}
+              onBlur={(e) => {
+                const next = e.relatedTarget as Node | null;
+                if (next && e.currentTarget.contains(next)) return;
+                scheduleCloseActiveGameSwitcher();
+              }}
+              onClick={() => {
+                if (activeGameSwitcherOpen) {
+                  closeActiveGameSwitcherNow();
+                } else {
+                  openActiveGameSwitcher();
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  if (activeGameSwitcherOpen) {
+                    closeActiveGameSwitcherNow();
+                  } else {
+                    openActiveGameSwitcher();
+                  }
+                }
+              }}
+            >
+              <div className="active-game-head">
+                <span>Active</span>
+                {managed.length > 1 ? (
+                  <FontAwesomeIcon
+                    icon={faChevronRight}
+                    className="active-game-chevron"
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </div>
               <strong>{activeGame.title}</strong>
-              {(downloadStatus || showSidebarAssist) && (
-                <div className="sidebar-status-block in-active-game">
-                  {downloadStatus ? (
-                    <button
-                      type="button"
-                      className="active-game-status"
-                      onClick={openDownloadsTab}
-                      title="Open Downloads"
-                    >
-                      <Throbber />
-                      <span className="status-copy">
-                        <span className="status-primary">{downloadStatus.primary}</span>
-                        {downloadStatus.secondary ? (
-                          <span className="status-secondary">{downloadStatus.secondary}</span>
-                        ) : null}
-                      </span>
-                    </button>
-                  ) : null}
-                  {showSidebarAssist ? (
-                    <div
-                      ref={handleSidebarAssistHost}
-                      className="sidebar-assist-host active"
-                      aria-hidden
-                    />
-                  ) : null}
-                </div>
-              )}
             </div>
-          ) : (
-            (downloadStatus || showSidebarAssist) && (
-              <div className="sidebar-status-block standalone">
+          ) : null}
+          {settings?.initial_setup_complete ? (
+            <div
+              className={
+                tab === "downloads"
+                  ? "sidebar-downloads is-active"
+                  : "sidebar-downloads"
+              }
+            >
+              <button
+                type="button"
+                className="sidebar-downloads-btn"
+                aria-current={tab === "downloads" ? "page" : undefined}
+                onClick={openDownloadsTab}
+                title="Open Downloads"
+              >
+                <span className="sidebar-downloads-head">
+                  <FontAwesomeIcon
+                    icon={faDownload}
+                    fixedWidth
+                    className="sidebar-nav-icon"
+                    aria-hidden="true"
+                  />
+                  <strong>Downloads</strong>
+                </span>
                 {downloadStatus ? (
-                  <button
-                    type="button"
-                    className="sidebar-status"
-                    onClick={openDownloadsTab}
-                    title="Open Downloads"
-                  >
+                  <span className="sidebar-downloads-status">
                     <Throbber />
                     <span className="status-copy">
                       <span className="status-primary">{downloadStatus.primary}</span>
                       {downloadStatus.secondary ? (
-                        <span className="status-secondary">{downloadStatus.secondary}</span>
+                        <span className="status-secondary">
+                          {downloadStatus.secondary}
+                        </span>
                       ) : null}
                     </span>
-                  </button>
+                  </span>
                 ) : null}
-                {showSidebarAssist ? (
-                  <div
-                    ref={handleSidebarAssistHost}
-                    className="sidebar-assist-host active"
-                    aria-hidden
-                  />
-                ) : null}
-              </div>
-            )
-          )}
+              </button>
+              {showSidebarAssist ? (
+                <div
+                  ref={handleSidebarAssistHost}
+                  className="sidebar-assist-host active"
+                  aria-hidden
+                />
+              ) : null}
+            </div>
+          ) : null}
           <div
             className="sidebar-p2p-status"
             title="Serverless iroh P2P endpoint status"
@@ -10490,6 +11430,70 @@ export default function App() {
         </div>
         </div>
       </aside>
+      {activeGameSwitcherOpen &&
+      activeGamePopoverPos &&
+      managed.length > 0 &&
+      typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="active-game-popover"
+              role="dialog"
+              aria-label="Switch managed game"
+              style={{
+                left: `${activeGamePopoverPos.left}px`,
+                bottom: `${activeGamePopoverPos.bottom}px`,
+              }}
+              onMouseEnter={clearActiveGameCloseTimer}
+              onMouseLeave={scheduleCloseActiveGameSwitcher}
+              onFocus={clearActiveGameCloseTimer}
+              onBlur={(e) => {
+                const next = e.relatedTarget as Node | null;
+                if (next && e.currentTarget.contains(next)) return;
+                scheduleCloseActiveGameSwitcher();
+              }}
+            >
+              <div className="active-game-popover-head">
+                <span>Managed Games</span>
+                <span className="active-game-popover-count">{managed.length}</span>
+              </div>
+              <div className="active-game-popover-grid">
+                {managed.map((g) => {
+                  const isActive = g.id === activeGame?.id;
+                  const cover = gameCoverSrc(g);
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      className={
+                        isActive
+                          ? "active-game-popover-card is-active"
+                          : "active-game-popover-card"
+                      }
+                      aria-pressed={isActive}
+                      title={g.title}
+                      onClick={() => void switchActiveGame(g)}
+                    >
+                      <span className="active-game-popover-cover">
+                        {cover ? (
+                          <img src={cover} alt="" loading="lazy" />
+                        ) : (
+                          <span className="active-game-popover-placeholder" aria-hidden="true">
+                            <FontAwesomeIcon icon={faGamepad} />
+                          </span>
+                        )}
+                        {isActive ? (
+                          <span className="active-game-popover-badge">Active</span>
+                        ) : null}
+                      </span>
+                      <span className="active-game-popover-title">{g.title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
 
       <main
         className={browseResultsVisible ? "main main-browse-scroll" : "main"}
@@ -10543,9 +11547,6 @@ export default function App() {
                 <div className="page-chrome">
                 <div className="panel-head">
                   <div className="detail-head-title">
-                    <button type="button" onClick={() => closeLibraryDetail()}>
-                      Home
-                    </button>
                     <h1>{libraryDetail.game.title}</h1>
                     <div className="detail-head-stats">
                       <span>
@@ -11196,34 +12197,36 @@ export default function App() {
                       );
                     })()}
                     {isBethesdaLootPluginId(libraryDetail.game.plugin_id) && (
-                      <div className="game-detail-subtabs" role="tablist" aria-label="Mod views">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={gameDetailSubTab === "mods"}
-                          className={
-                            gameDetailSubTab === "mods"
-                              ? "game-detail-subtab active"
-                              : "game-detail-subtab"
-                          }
-                          onClick={() => setGameDetailSubTab("mods")}
-                        >
-                          Staged Mods ({mods.length})
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={gameDetailSubTab === "plugins"}
-                          className={
-                            gameDetailSubTab === "plugins"
-                              ? "game-detail-subtab active"
-                              : "game-detail-subtab"
-                          }
-                          onClick={() => setGameDetailSubTab("plugins")}
-                        >
-                          Plugins (LOOT)
-                          {bethesdaPluginCount !== null ? ` (${bethesdaPluginCount})` : ""}
-                        </button>
+                      <div className="page-tabs-row">
+                        <div className="game-detail-subtabs" role="tablist" aria-label="Mod views">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={gameDetailSubTab === "mods"}
+                            className={
+                              gameDetailSubTab === "mods"
+                                ? "game-detail-subtab active"
+                                : "game-detail-subtab"
+                            }
+                            onClick={() => setGameDetailSubTab("mods")}
+                          >
+                            Staged Mods ({mods.length})
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={gameDetailSubTab === "plugins"}
+                            className={
+                              gameDetailSubTab === "plugins"
+                                ? "game-detail-subtab active"
+                                : "game-detail-subtab"
+                            }
+                            onClick={() => setGameDetailSubTab("plugins")}
+                          >
+                            Plugins (LOOT)
+                            {bethesdaPluginCount !== null ? ` (${bethesdaPluginCount})` : ""}
+                          </button>
+                        </div>
                       </div>
                     )}
                     {(!isBethesdaLootPluginId(libraryDetail.game.plugin_id) ||
@@ -11240,6 +12243,35 @@ export default function App() {
                           >
                             <FontAwesomeIcon icon={faFileImport} />
                           </button>
+                          {libraryDetail.game.steam_workshop_app_id != null &&
+                            libraryDetail.game.steam_workshop_app_id > 0 && (
+                            <button
+                              type="button"
+                              title="Scan and import mods already subscribed in Steam"
+                              onClick={() => {
+                                setLocalWorkshopOpen(true);
+                                setLocalWorkshopScanning(true);
+                                setLocalWorkshopItems([]);
+                                setLocalWorkshopSelected(new Set());
+                                void api
+                                  .scanLocalSteamWorkshop(libraryDetail.game.id)
+                                  .then((items) => {
+                                    setLocalWorkshopItems(items);
+                                    setLocalWorkshopSelected(
+                                      new Set(
+                                        items
+                                          .filter((it) => !it.already_staged)
+                                          .map((it) => it.published_file_id),
+                                      ),
+                                    );
+                                  })
+                                  .catch((e) => setError(String(e)))
+                                  .finally(() => setLocalWorkshopScanning(false));
+                              }}
+                            >
+                              Import Steam Workshop
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={autoSortingMods || mods.length < 2}
@@ -11387,6 +12419,8 @@ export default function App() {
                                 ["nexus", "Nexus"] as const,
                                 ["thunderstore", "Thunderstore"] as const,
                                 ["modio", "mod.io"] as const,
+                                ["steam", "Steam Workshop"] as const,
+                                ["raftmodding", "RaftModding"] as const,
                               ] as const
                             ).map(([id, label]) => (
                               <SegmentTab
@@ -11927,138 +12961,7 @@ export default function App() {
                   </div>
                 </div>
               </>
-            ) : (
-              <div className="page-view">
-                <div className="page-chrome">
-                <div className="panel-head">
-                  <h1>Library</h1>
-                  <div className="panel-head-actions">
-                    <button onClick={scan}>Scan games</button>
-                  </div>
-                </div>
-                {relinkPrompt && (
-                  <div className="panel relink-panel">
-                    <h3>Relink {relinkPrompt.game.title}</h3>
-                    <p className="note">
-                      The install folder moved. Confirming will update the managed
-                      entry and migrate staged mod data to the new game ID.
-                    </p>
-                    <dl className="detail-dl">
-                      <dt>Old path</dt>
-                      <dd>{relinkPrompt.game.install_path}</dd>
-                      <dt>New path</dt>
-                      <dd>{relinkPrompt.health.new_install_path ?? "—"}</dd>
-                    </dl>
-                    <div className="row-actions">
-                      <button type="button" onClick={() => void confirmRelink()}>
-                        Relink
-                      </button>
-                      <button type="button" onClick={() => setRelinkPrompt(null)}>
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                )}
-                </div>
-                <div className="page-scroll" ref={libraryHomeScrollRef}>
-                <ResultsReveal
-                  show={showLibraryHome}
-                  skeleton={
-                    <>
-                      <h2>Managed</h2>
-                      <BrowseGridSkeleton count={6} minCardPx={160} />
-                      <h2>Unmanaged</h2>
-                      <BrowseGridSkeleton count={8} minCardPx={160} />
-                    </>
-                  }
-                >
-                {showLibraryHome ? (
-                <>
-                {managed.length > 0 && (
-                  <>
-                    <h2>Managed</h2>
-                    <div className="library-posters">
-                      <BrowseVirtualGrid
-                        items={managed}
-                        scrollRef={libraryHomeScrollRef}
-                        minCardPx={160}
-                        fixedRowHeight={!managedHasActions}
-                        hasMeta={false}
-                        active={tab === "library"}
-                        staggerEnter
-                        trackScrollMargin
-                        getKey={getLibraryGameKey}
-                        renderItem={renderLibraryManagedItem}
-                        renderSkeletonItem={renderLibraryGridSkeletonCard}
-                      />
-                    </div>
-                  </>
-                )}
-                <h2>Unmanaged</h2>
-                {catalogLookupBusy && unmanaged.length > 0 && (
-                  <p className="note">Looking up Nexus / Thunderstore / mod.io…</p>
-                )}
-                <div className="library-posters">
-                    {unmanaged.length === 0 ? (
-                      <p className="note">
-                        No unmanaged games found. Scan again if you installed something
-                        while the app was open.
-                      </p>
-                    ) : (
-                    <BrowseVirtualGrid
-                      items={unmanaged}
-                      scrollRef={libraryHomeScrollRef}
-                      minCardPx={160}
-                      fixedRowHeight
-                      hasMeta={false}
-                      active={tab === "library"}
-                      staggerEnter
-                      trackScrollMargin
-                      getKey={getLibraryGameKey}
-                      renderItem={renderLibraryUnmanagedItem}
-                      renderSkeletonItem={renderLibraryGridSkeletonCard}
-                    />
-                    )}
-                </div>
-                <LauncherLibrariesSection
-                  sections={librarySections}
-                  loading={librarySectionsLoading}
-                  active={tab === "library"}
-                  scrollRef={libraryHomeScrollRef}
-                  installsByGameId={launcherInstalls}
-                  resolveCoverSrc={gameCoverSrc}
-                  onSelectGame={setInstallModalGame}
-                  onCoverExhausted={queueLibraryCatalogCover}
-                  onRefresh={(refreshRemote) => void refreshLauncherLibraries(refreshRemote)}
-                  onOpenSettings={() => setTab("settings")}
-                />
-                </>
-                ) : null}
-                </ResultsReveal>
-                </div>
-              </div>
-            )}
-            </ViewSwitch>
-          </section>
-          </ParkedTabGate>
-        </div>
-        ) : null}
-
-        {collectionsKeptRef.current ? (
-        <div
-          className={tab === "collections" ? "tab-kept" : "tab-kept tab-parked"}
-          inert={tab !== "collections"}
-          aria-hidden={tab !== "collections" ? true : undefined}
-        >
-          <ParkedTabGate active={tab === "collections"}>
-          <section className="panel page-panel">
-            <ViewSwitch
-              viewKey={collectionsViewKey}
-              className="page-view"
-              initial={false}
-              onEntered={setCollectionsViewSettled}
-            >
-            {savedDetail ? (() => {
+            ) : libraryTab === "collections" && savedDetail ? (() => {
               const matchedGroup = savedCollectionGameGroups.find((g) =>
                 g.collections.some((c) => c.id === savedDetail.entry.id),
               );
@@ -12073,7 +12976,7 @@ export default function App() {
                   onRename={(nextName) =>
                     renameSavedCollectionById(savedDetail.entry.id, nextName)
                   }
-                  backLabel="Home"
+                  backLabel="Collections"
                   onBack={() => {
                     savedOpenRef.current += 1;
                     setSavedDetail(null);
@@ -12199,11 +13102,11 @@ export default function App() {
                   showMods={showSavedMods}
                   skeletonCount={savedDetail.entry.mod_count}
                   scrollRef={mainScrollRef}
-                  active={tab === "collections"}
+                  active={collectionsActive}
                   onOpenMod={(hit) =>
                     void openCollectionMod(
                       hit,
-                      "collections",
+                      "library",
                       savedInstallGameId ||
                         managed.find((g) =>
                           savedCollectionMatchesGame(savedDetail.entry, g),
@@ -12217,27 +13120,168 @@ export default function App() {
               <div className="page-view">
                 <div className="page-chrome">
                 <div className="panel-head">
-                  <h1>Saved Collections</h1>
+                  <h1>Library</h1>
                   <div className="panel-head-actions">
-                    <button
-                      type="button"
-                      className="mods-toolbar-icon-btn"
-                      aria-label="Import collection"
-                      title="Import collection"
-                      onClick={() => {
-                        setError(null);
-                        setCollectionImportOpen(true);
-                      }}
-                    >
-                      <FontAwesomeIcon icon={faPlus} />
-                    </button>
+                    {libraryTab === "games" ? (
+                      <button onClick={scan}>Scan games</button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="mods-toolbar-icon-btn"
+                        aria-label="Import collection"
+                        title="Import collection"
+                        onClick={() => {
+                          setError(null);
+                          setCollectionImportOpen(true);
+                        }}
+                      >
+                        <FontAwesomeIcon icon={faPlus} />
+                      </button>
+                    )}
                   </div>
                 </div>
-                <p className="note">
-                  Local Emperor share codes grouped by game. Create one from Library →
-                  game → Save loadout, or import a code or file here.
-                </p>
+                <div className="page-tabs-row">
+                  <Segment>
+                    <SegmentTab
+                      layoutId="library-tabs"
+                      active={libraryTab === "games"}
+                      onClick={() => {
+                        setLibraryTab("games");
+                        savedOpenRef.current += 1;
+                        setSavedDetail(null);
+                        setSavedDetailPending(false);
+                      }}
+                    >
+                      <FontAwesomeIcon icon={faGamepad} /> Games
+                    </SegmentTab>
+                    <SegmentTab
+                      layoutId="library-tabs"
+                      active={libraryTab === "collections"}
+                      onClick={() => {
+                        setLibraryTab("collections");
+                        savedOpenRef.current += 1;
+                        setSavedDetail(null);
+                        setSavedDetailPending(false);
+                      }}
+                    >
+                      <FontAwesomeIcon icon={faLayerGroup} /> Collections
+                    </SegmentTab>
+                  </Segment>
                 </div>
+                {libraryTab === "games" && relinkPrompt && (
+                  <div className="panel relink-panel">
+                    <h3>Relink {relinkPrompt.game.title}</h3>
+                    <p className="note">
+                      The install folder moved. Confirming will update the managed
+                      entry and migrate staged mod data to the new game ID.
+                    </p>
+                    <dl className="detail-dl">
+                      <dt>Old path</dt>
+                      <dd>{relinkPrompt.game.install_path}</dd>
+                      <dt>New path</dt>
+                      <dd>{relinkPrompt.health.new_install_path ?? "—"}</dd>
+                    </dl>
+                    <div className="row-actions">
+                      <button type="button" onClick={() => void confirmRelink()}>
+                        Relink
+                      </button>
+                      <button type="button" onClick={() => setRelinkPrompt(null)}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {libraryTab === "collections" && (
+                  <p className="note">
+                    Local Emperor share codes grouped by game. Create one from Library →
+                    game → Save loadout, or import a code or file here.
+                  </p>
+                )}
+                </div>
+                {libraryTab === "games" ? (
+                <div className="page-scroll" ref={libraryHomeScrollRef}>
+                <ResultsReveal
+                  show={showLibraryHome}
+                  skeleton={
+                    <>
+                      <h2>Managed</h2>
+                      <BrowseGridSkeleton count={6} minCardPx={160} />
+                      <h2>Unmanaged</h2>
+                      <BrowseGridSkeleton count={8} minCardPx={160} />
+                    </>
+                  }
+                >
+                {showLibraryHome ? (
+                <>
+                {managed.length > 0 && (
+                  <>
+                    <h2>Managed</h2>
+                    <div className="library-posters">
+                      <BrowseVirtualGrid
+                        items={managed}
+                        scrollRef={libraryHomeScrollRef}
+                        minCardPx={160}
+                        fixedRowHeight={!managedHasActions}
+                        hasMeta={false}
+                        active={tab === "library" && libraryTab === "games"}
+                        staggerEnter
+                        trackScrollMargin
+                        getKey={getLibraryGameKey}
+                        renderItem={renderLibraryManagedItem}
+                        renderSkeletonItem={renderLibraryGridSkeletonCard}
+                      />
+                    </div>
+                  </>
+                )}
+                <h2>Unmanaged</h2>
+                {catalogLookupBusy && unmanaged.length > 0 && (
+                  <p className="note">Looking up Nexus / Thunderstore / mod.io…</p>
+                )}
+                <div className="library-posters">
+                    {unmanaged.length === 0 ? (
+                      <p className="note">
+                        No unmanaged games found. Scan again if you installed something
+                        while the app was open.
+                      </p>
+                    ) : (
+                    <BrowseVirtualGrid
+                      items={unmanaged}
+                      scrollRef={libraryHomeScrollRef}
+                      minCardPx={160}
+                      fixedRowHeight
+                      hasMeta={false}
+                      active={tab === "library" && libraryTab === "games"}
+                      staggerEnter
+                      trackScrollMargin
+                      getKey={getLibraryGameKey}
+                      renderItem={renderLibraryUnmanagedItem}
+                      renderSkeletonItem={renderLibraryGridSkeletonCard}
+                    />
+                    )}
+                </div>
+                <LauncherLibrariesSection
+                  sections={librarySections}
+                  loading={librarySectionsLoading}
+                  active={tab === "library" && libraryTab === "games"}
+                  scrollRef={libraryHomeScrollRef}
+                  installsByGameId={launcherInstalls}
+                  savedCollectionCounts={librarySavedCollectionCounts}
+                  resolveCoverSrc={gameCoverSrc}
+                  onSelectGame={setInstallModalGame}
+                  onCoverExhausted={queueLibraryCatalogCover}
+                  onRefresh={(refreshRemote) => void refreshLauncherLibraries(refreshRemote)}
+                  onOpenSettings={() => setTab("settings")}
+                  onToggleFavorite={handleToggleLibraryFavorite}
+                  onToggleHidden={handleToggleLibraryHidden}
+                  onCancelInstall={(jobId) => {
+                    void api.cancelLauncherInstall(jobId).catch((e) => setError(String(e)));
+                  }}
+                />
+                </>
+                ) : null}
+                </ResultsReveal>
+                </div>
+                ) : (
                 <div className="page-scroll">
                 {showCollectionsList ? (
                   <CollectionsGameList
@@ -12396,6 +13440,7 @@ export default function App() {
                   <BrowseListSkeleton count={6} posters />
                 )}
                 </div>
+                )}
               </div>
             )}
             </ViewSwitch>
@@ -12405,9 +13450,8 @@ export default function App() {
         ) : null}
 
         {tab === "setup" ? (
-        <ViewSwitch viewKey={tab} className="view-slot">
-        {tab === "setup" && (
           <section className="panel page-panel">
+            <ViewSwitch viewKey={tab} className="page-view">
             <div className="page-chrome">
             <div className="panel-head">
               <h1>Setup</h1>
@@ -12435,9 +13479,8 @@ export default function App() {
               </button>
             </div>
             </div>
+            </ViewSwitch>
           </section>
-        )}
-        </ViewSwitch>
         ) : null}
 
         {friendsKeptRef.current ? (
@@ -12449,6 +13492,7 @@ export default function App() {
           <ParkedTabGate active={tab === "friends"}>
             <FriendsPage
               active={tab === "friends"}
+              homeSignal={friendsHomeSignal}
               pendingJoinCode={pendingFriendInviteCode}
               onConsumePendingJoinCode={() => setPendingFriendInviteCode(null)}
               managed={managed}
@@ -12518,6 +13562,7 @@ export default function App() {
           aria-hidden={tab !== "browse" ? true : undefined}
         >
           <ParkedTabGate active={tab === "browse"}>
+          <section className={browseDetail ? "panel page-panel" : "panel browse-workspace"}>
           <ViewSwitch
             onEntered={setBrowseViewSettled}
             viewKey={
@@ -12527,7 +13572,7 @@ export default function App() {
                   : `collection:${browseDetail.hit.slug}`
                 : "browse-results"
             }
-            className={browseDetail ? "panel page-panel" : "panel browse-workspace"}
+            className="page-view"
             initial={false}
           >
             {browseDetail ? (
@@ -12535,18 +13580,18 @@ export default function App() {
                 <div className="page-chrome">
                 <div className="panel-head">
                   <div className="detail-head-title">
-                    <button type="button" onClick={() => closeBrowseDetail()}>
-                      Home
-                    </button>
                     <h1>
                       {browseDetail.kind === "mod"
                         ? (presentName(modDetail?.name) ??
                           presentName(tsDetail?.name) ??
                           presentName(modioDetail?.name) ??
+                          presentName(rmDetail?.title) ??
                           browseDetail.hit.name)
                         : browseDetail.hit.name}
                     </h1>
                   </div>
+                </div>
+                <div className="page-tabs-row">
                   <Segment>
                     <SegmentTab
                       layoutId="browse-detail-tabs"
@@ -12587,7 +13632,9 @@ export default function App() {
                           null,
                           (browseDetail.hit.source === "modio"
                             ? modioDetail?.picture_url
-                            : modDetail?.picture_url) ?? browseDetail.hit.picture_url,
+                            : browseDetail.hit.source === "raftmodding"
+                              ? (rmDetail?.banner_image_url ?? rmDetail?.icon_image_url)
+                              : modDetail?.picture_url) ?? browseDetail.hit.picture_url,
                         ) ? (
                           <img
                             src={
@@ -12595,7 +13642,9 @@ export default function App() {
                                 null,
                                 (browseDetail.hit.source === "modio"
                                   ? modioDetail?.picture_url
-                                  : modDetail?.picture_url) ??
+                                  : browseDetail.hit.source === "raftmodding"
+                                    ? (rmDetail?.banner_image_url ?? rmDetail?.icon_image_url)
+                                    : modDetail?.picture_url) ??
                                   browseDetail.hit.picture_url,
                               )!
                             }
@@ -12614,8 +13663,10 @@ export default function App() {
                                 : browseDetail.hit.source === "thunderstore"
                                   ? (tsDetail?.namespace ??
                                     browseDetail.hit.author)
-                                  : (modDetail?.author ??
-                                    browseDetail.hit.author)) ?? null;
+                                  : browseDetail.hit.source === "raftmodding"
+                                    ? (rmDetail?.author || browseDetail.hit.author)
+                                    : (modDetail?.author ??
+                                      browseDetail.hit.author)) ?? null;
                             const uploader =
                               browseDetail.hit.source === "nexus"
                                 ? (modDetail?.uploaded_by ?? null)
@@ -12683,19 +13734,31 @@ export default function App() {
                           {(
                             (browseDetail.hit.source === "modio"
                               ? modioDetail?.downloads
-                              : modDetail?.downloads) ?? browseDetail.hit.downloads
+                              : browseDetail.hit.source === "raftmodding"
+                                ? rmDetail?.downloads
+                                : modDetail?.downloads) ?? browseDetail.hit.downloads
                           ) != null && (
                             <span>
                               {(
                                 (browseDetail.hit.source === "modio"
                                   ? modioDetail?.downloads
-                                  : modDetail?.downloads) ?? browseDetail.hit.downloads
+                                  : browseDetail.hit.source === "raftmodding"
+                                    ? rmDetail?.downloads
+                                    : modDetail?.downloads) ?? browseDetail.hit.downloads
                               )!.toLocaleString()}{" "}
                               downloads
                             </span>
                           )}
-                          {modDetail?.version && browseDetail.hit.source !== "modio" && (
-                            <span>v{modDetail.version}</span>
+                          {(browseDetail.hit.source === "raftmodding"
+                            ? (rmDetail?.latest_version ?? browseDetail.hit.latest_version)
+                            : modDetail?.version) &&
+                            browseDetail.hit.source !== "modio" && (
+                            <span>
+                              v
+                              {browseDetail.hit.source === "raftmodding"
+                                ? (rmDetail?.latest_version ?? browseDetail.hit.latest_version)
+                                : modDetail?.version}
+                            </span>
                           )}
                           {(modDetail?.category ?? browseDetail.hit.category) &&
                             browseDetail.hit.source !== "modio" && (
@@ -12819,6 +13882,91 @@ export default function App() {
                                 Install primary
                               </button>
                             </>
+                          ) : browseDetail.hit.source === "steam" ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openExternal(
+                                    steamDetail?.workshop_url ||
+                                      `https://steamcommunity.com/sharedfiles/filedetails/?id=${browseDetail.hit.steam_published_file_id}`,
+                                  )
+                                }
+                              >
+                                Open on Steam
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void installSteamWorkshopMod()}
+                              >
+                                Install
+                              </button>
+                              {browseDetail.hit.steam_published_file_id != null && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const appId =
+                                      browseDetail.hit.steam_app_id ??
+                                      steamDetail?.app_id ??
+                                      activeGame?.steam_workshop_app_id ??
+                                      0;
+                                    if (appId > 0) {
+                                      void openSteamModRequirements(
+                                        appId,
+                                        browseDetail.hit.steam_published_file_id!,
+                                        browseDetail.hit.name,
+                                      );
+                                    }
+                                  }}
+                                >
+                                  Requirements
+                                </button>
+                              )}
+                            </>
+                          ) : browseDetail.hit.source === "raftmodding" ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openExternal(
+                                    rmDetail?.mod_url ||
+                                      browseDetail.hit.profile_url ||
+                                      `https://www.raftmodding.com/mods/${encodeURIComponent(
+                                        browseDetail.hit.raftmodding_mod_id ?? "",
+                                      )}`,
+                                  )
+                                }
+                              >
+                                Open on RaftModding
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void installRaftmoddingVersion(
+                                    rmDetail?.versions?.[0]?.id ?? null,
+                                    rmDetail?.versions?.[0]?.version ??
+                                      rmDetail?.latest_version ??
+                                      browseDetail.hit.latest_version ??
+                                      null,
+                                  )
+                                }
+                              >
+                                Install latest
+                              </button>
+                              {browseDetail.hit.raftmodding_mod_id && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openRaftmoddingModRequirements(
+                                      browseDetail.hit.raftmodding_mod_id!,
+                                      rmDetail?.title || browseDetail.hit.name,
+                                    )
+                                  }
+                                >
+                                  Requirements
+                                </button>
+                              )}
+                            </>
                           ) : (
                             <button
                               type="button"
@@ -12837,6 +13985,8 @@ export default function App() {
                           )}
                           {browseDetail.hit.source !== "thunderstore" &&
                             browseDetail.hit.source !== "modio" &&
+                            browseDetail.hit.source !== "steam" &&
+                            browseDetail.hit.source !== "raftmodding" &&
                             browseDetail.hit.mod_id != null && (
                               <button
                                 type="button"
@@ -12870,22 +14020,40 @@ export default function App() {
                     </div>
 
                     {browseDetail.tab === "info" ? (
-                      modDetailLoading && !modDetail && !tsDetail && !modioDetail ? (
+                      modDetailLoading &&
+                      !modDetail &&
+                      !tsDetail &&
+                      !modioDetail &&
+                      !steamDetail &&
+                      !rmDetail ? (
                         <div className="page-scroll" ref={browseDetailScrollRef}>
                         <ModDetailSkeleton tab="info" />
                         </div>
                       ) : (
                       <div className="detail-body page-scroll" ref={browseDetailScrollRef}>
                         {browseDetail.hit.source !== "thunderstore" &&
-                          browseDetail.hit.source !== "modio" && (
+                          browseDetail.hit.source !== "modio" &&
+                          browseDetail.hit.source !== "steam" &&
+                          browseDetail.hit.source !== "raftmodding" && (
                             <NexusUnavailableCallout detail={modDetail} />
                           )}
-                        {browseDetail.hit.source !== "thunderstore" &&
-                          browseDetail.hit.source !== "modio" && (
+                        {browseDetail.hit.source === "steam" ? (
+                          <ImageCarousel
+                            slides={(steamDetail?.previews ?? []).map((url) => ({
+                              url,
+                            }))}
+                          />
+                        ) : (
+                          browseDetail.hit.source !== "thunderstore" &&
+                          browseDetail.hit.source !== "modio" &&
+                          browseDetail.hit.source !== "raftmodding" && (
                             <ImageCarousel slides={modDetail?.image_urls ?? []} />
-                          )}
+                          )
+                        )}
                         {(browseDetail.hit.source === "thunderstore" ||
                           browseDetail.hit.source === "modio" ||
+                          browseDetail.hit.source === "steam" ||
+                          browseDetail.hit.source === "raftmodding" ||
                           !nexusModUnavailable(modDetail) ||
                           Boolean(
                             (
@@ -12906,12 +14074,27 @@ export default function App() {
                                     ? (modioDetail?.description ??
                                       modioDetail?.summary ??
                                       browseDetail.hit.summary)
-                                    : (modDetail?.description ??
-                                      modDetail?.summary ??
-                                      browseDetail.hit.summary)
+                                    : browseDetail.hit.source === "steam"
+                                      ? (steamDetail?.description ??
+                                        steamDetail?.short_description ??
+                                        browseDetail.hit.summary)
+                                      : browseDetail.hit.source === "raftmodding"
+                                        ? (rmDetail?.description ||
+                                          browseDetail.hit.summary)
+                                        : (modDetail?.description ??
+                                          modDetail?.summary ??
+                                          browseDetail.hit.summary)
                               }
                             />
                           </>
+                        )}
+                        {browseDetail.hit.source === "steam" &&
+                          (steamDetail?.children?.length ?? 0) > 0 && (
+                          <p className="note">
+                            This Workshop item lists {steamDetail!.children.length}{" "}
+                            required dependency item(s). Click Requirements to review
+                            and install them.
+                          </p>
                         )}
                         {browseDetail.hit.source === "modio" &&
                           modioDetail?.has_dependencies && (
@@ -12982,6 +14165,42 @@ export default function App() {
                             ))}
                             {modioFiles.length === 0 && (
                               <li className="empty">No files found for this mod.</li>
+                            )}
+                          </ul>
+                        ) : browseDetail.hit.source === "raftmodding" ? (
+                          <ul className="list">
+                            {(rmDetail?.versions ?? []).map((v, idx) => (
+                              <li key={v.id}>
+                                <div>
+                                  <strong>
+                                    v{v.version}
+                                    {idx === 0 ? (
+                                      <span className="pill">Latest</span>
+                                    ) : null}
+                                    {detailInstalledFileIds.has(v.id) ? (
+                                      <span className="pill ok">Installed</span>
+                                    ) : null}
+                                  </strong>
+                                  <small>
+                                    {v.downloadCount
+                                      ? `${v.downloadCount.toLocaleString()} downloads`
+                                      : "Release"}
+                                    {v.createdAt ? ` · ${v.createdAt.slice(0, 10)}` : ""}
+                                    {v.changelog ? ` · ${v.changelog}` : ""}
+                                  </small>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void installRaftmoddingVersion(v.id, v.version)
+                                  }
+                                >
+                                  Install
+                                </button>
+                              </li>
+                            ))}
+                            {(rmDetail?.versions?.length ?? 0) === 0 && (
+                              <li className="empty">No versions found for this mod.</li>
                             )}
                           </ul>
                         ) : nexusModUnavailable(modDetail) ? (
@@ -13073,14 +14292,30 @@ export default function App() {
                           )}
                         </dl>
                         <div className="actions">
+                          {collectionHitSource(browseDetail.hit) === "steam" &&
+                            browseDetail.hit.steam_collection_id != null && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openExternal(
+                                  steamCollectionDetail?.collection.workshop_url ||
+                                    `https://steamcommunity.com/sharedfiles/filedetails/?id=${browseDetail.hit.steam_collection_id}`,
+                                )
+                              }
+                            >
+                              Open on Steam
+                            </button>
+                          )}
                           <button onClick={() => installCollection(browseDetail.hit)}>
                             {collectionHitSource(browseDetail.hit) === "thunderstore" ||
+                            collectionHitSource(browseDetail.hit) === "steam" ||
                             isPremium
                               ? "Install"
                               : "Download Assist"}
                           </button>
                         </div>
-                        {collectionHitSource(browseDetail.hit) !== "thunderstore" && (
+                        {collectionHitSource(browseDetail.hit) !== "thunderstore" &&
+                          collectionHitSource(browseDetail.hit) !== "steam" && (
                           <label className="inline">
                             <input
                               type="checkbox"
@@ -13095,7 +14330,10 @@ export default function App() {
                     </div>
 
                     {browseDetail.tab === "info" ? (
-                      collectionDetailLoading && !collectionDetail && !tsDetail ? (
+                      collectionDetailLoading &&
+                      !collectionDetail &&
+                      !tsDetail &&
+                      !steamCollectionDetail ? (
                         <div className="page-scroll" ref={browseDetailScrollRef}>
                         <CollectionDetailSkeleton tab="info" />
                         </div>
@@ -13107,11 +14345,72 @@ export default function App() {
                             text={
                               collectionHitSource(browseDetail.hit) === "thunderstore"
                                 ? (tsDetail?.description ?? browseDetail.hit.summary)
-                                : (collectionDetail?.description ??
-                                  collectionDetail?.summary ??
-                                  browseDetail.hit.summary)
+                                : collectionHitSource(browseDetail.hit) === "steam"
+                                  ? (steamCollectionDetail?.collection.description ??
+                                    steamCollectionDetail?.collection.short_description ??
+                                    browseDetail.hit.summary)
+                                  : (collectionDetail?.description ??
+                                    collectionDetail?.summary ??
+                                    browseDetail.hit.summary)
                             }
                           />
+                        </div>
+                      )
+                    ) : collectionHitSource(browseDetail.hit) === "steam" ? (
+                      collectionFilesLoading && !steamCollectionDetail ? (
+                        <div className="page-scroll" ref={browseDetailScrollRef}>
+                        <CollectionDetailSkeleton tab="files" />
+                        </div>
+                      ) : (
+                        <div className="detail-body page-view">
+                          <div className="page-chrome">
+                          <h2>
+                            Included items (
+                            {steamCollectionDetail?.items.length ?? 0})
+                          </h2>
+                          </div>
+                          <div className="page-scroll" ref={browseDetailScrollRef}>
+                          <ul className="list">
+                            {(steamCollectionDetail?.items ?? []).map((item) => (
+                              <li
+                                key={item.published_file_id}
+                                className="list-row-clickable"
+                                onClick={() =>
+                                  void openMod(
+                                    {
+                                      ...blankCatalogHit(
+                                        "steam",
+                                        `steam:${item.app_id}:${item.published_file_id}`,
+                                        item.title,
+                                      ),
+                                      summary: item.short_description,
+                                      picture_url: item.preview_url,
+                                      author: item.author,
+                                      downloads: item.subscriptions,
+                                      endorsements: item.favorited,
+                                      tags: item.tags,
+                                      steam_app_id: item.app_id,
+                                      steam_published_file_id: item.published_file_id,
+                                      steam_time_updated: item.time_updated,
+                                      steam_file_size: item.file_size,
+                                    },
+                                    "info",
+                                  )
+                                }
+                              >
+                                <div>
+                                  <strong>{item.title}</strong>
+                                  <small>
+                                    {item.author ? `by ${item.author}` : `#${item.published_file_id}`}
+                                  </small>
+                                </div>
+                              </li>
+                            ))}
+                            {(steamCollectionDetail?.items.length ?? 0) === 0 && (
+                              <li className="empty">No items found in this collection.</li>
+                            )}
+                          </ul>
+                          </div>
                         </div>
                       )
                     ) : collectionHitSource(browseDetail.hit) === "thunderstore" ? (
@@ -13247,76 +14546,21 @@ export default function App() {
                 <div className="browse-chrome">
                 <div className="panel-head">
                   <div className="detail-head-title">
-                    <button type="button" onClick={scrollBrowseHome}>
-                      Home
-                    </button>
                     <h1>Browse Mods</h1>
                   </div>
                   <div className="panel-head-actions">
-                    <Segment>
-                      <SegmentTab
-                        layoutId="browse-mode"
-                        active={browseMode === "mods"}
-                        onClick={() => {
-                          setBrowseMode("mods");
-                          setBrowseSort("endorsements");
-                          setBrowseCategory("");
-                          setBrowseVersion("");
-                          setBrowseAuthor("");
-                          setBrowseAuthorDraft("");
-                          setBrowseTags({});
-                          setBrowseDetail(null);
-                          runSearch("mods", searchQuery, {
-                            ...browseOpts,
-                            sort: "endorsements",
-                            category: null,
-                            gameVersion: null,
-                            author: null,
-                            tagsInclude: [],
-                            tagsExclude: [],
-                            offset: 0,
-                          });
-                        }}
-                      >
-                        Mods
-                      </SegmentTab>
-                      <SegmentTab
-                        layoutId="browse-mode"
-                        active={browseMode === "collections"}
-                        onClick={() => {
-                          setBrowseMode("collections");
-                          setBrowseSort("endorsements");
-                          setBrowseCategory("");
-                          setBrowseVersion("");
-                          setBrowseAuthor("");
-                          setBrowseAuthorDraft("");
-                          setBrowseTags({});
-                          setBrowseDetail(null);
-                          if (sourceFilter === "modio") setSourceFilter("all");
-                          runSearch("collections", searchQuery, {
-                            ...browseOpts,
-                            sort: "endorsements",
-                            category: null,
-                            gameVersion: null,
-                            author: null,
-                            tagsInclude: [],
-                            tagsExclude: [],
-                            offset: 0,
-                          });
-                        }}
-                      >
-                        Collections
-                      </SegmentTab>
-                    </Segment>
                     {(browseMode === "mods"
                       ? [
                           Boolean(activeGame?.nexus_domain),
                           Boolean(activeGame?.thunderstore_community),
                           Boolean(activeGame?.modio_game_id),
+                          Boolean(activeGame?.steam_workshop_app_id),
+                          Boolean(activeGame?.raftmodding_enabled),
                         ]
                       : [
                           Boolean(activeGame?.nexus_domain),
                           Boolean(activeGame?.thunderstore_community),
+                          Boolean(activeGame?.steam_workshop_app_id),
                         ]
                     ).filter(Boolean).length > 1 && (
                         <Segment className="source-filter">
@@ -13331,6 +14575,12 @@ export default function App() {
                                 : []),
                               ...(browseMode === "mods" && activeGame?.modio_game_id
                                 ? ([["modio", "mod.io"]] as const)
+                                : []),
+                              ...(activeGame?.steam_workshop_app_id
+                                ? ([["steam", "Steam Workshop"]] as const)
+                                : []),
+                              ...(browseMode === "mods" && activeGame?.raftmodding_enabled
+                                ? ([["raftmodding", "RaftModding"]] as const)
                                 : []),
                             ]
                           ).map(([id, label]) => (
@@ -13409,10 +14659,70 @@ export default function App() {
                     </Segment>
                   </div>
                 </div>
+                <div className="page-tabs-row">
+                  <Segment>
+                    <SegmentTab
+                      layoutId="browse-mode"
+                      active={browseMode === "mods"}
+                      onClick={() => {
+                        setBrowseMode("mods");
+                        setBrowseSort("endorsements");
+                        setBrowseCategory("");
+                        setBrowseVersion("");
+                        setBrowseAuthor("");
+                        setBrowseAuthorDraft("");
+                        setBrowseTags({});
+                        setBrowseDetail(null);
+                      }}
+                    >
+                      <FontAwesomeIcon icon={faPuzzlePiece} /> Mods
+                    </SegmentTab>
+                    <SegmentTab
+                      layoutId="browse-mode"
+                      active={browseMode === "collections"}
+                      onClick={() => {
+                        setBrowseMode("collections");
+                        setBrowseSort("endorsements");
+                        setBrowseCategory("");
+                        setBrowseVersion("");
+                        setBrowseAuthor("");
+                        setBrowseAuthorDraft("");
+                        setBrowseTags({});
+                        setBrowseDetail(null);
+                        if (
+                          sourceFilter === "modio" ||
+                          sourceFilter === "raftmodding"
+                        ) {
+                          setSourceFilter("all");
+                        }
+                      }}
+                    >
+                      <FontAwesomeIcon icon={faLayerGroup} /> Collections
+                    </SegmentTab>
+                  </Segment>
+                </div>
                 {!activeGame ? (
                   <p>Select a managed game first.</p>
                 ) : (
                   <>
+                    {sourceFilter === "steam" &&
+                      activeGame.steam_workshop_app_id != null &&
+                      activeGame.steam_workshop_app_id > 0 &&
+                      !steamSync?.has_api_key && (
+                        <div className="status-card" style={{ marginBottom: "0.75rem" }}>
+                          <span>
+                            Steam Workshop search requires a free Steam Web API key.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTab("settings");
+                            }}
+                          >
+                            Open Settings
+                          </button>
+                        </div>
+                      )}
                     <div className="row browse-search-row" ref={authorSuggestRef}>
                       <div className="browse-search-field">
                         <input
@@ -13563,14 +14873,7 @@ export default function App() {
                         Sort
                         <select
                           value={browseSort}
-                          onChange={(e) => {
-                            const sort = e.target.value;
-                            setBrowseSort(sort);
-                            runSearch(browseMode, searchQuery, {
-                              ...browseOpts,
-                              sort,
-                            });
-                          }}
+                          onChange={(e) => setBrowseSort(e.target.value)}
                         >
                           {sortOptions.map((o) => (
                             <option key={o.value} value={o.value}>
@@ -13583,14 +14886,7 @@ export default function App() {
                         Category
                         <select
                           value={browseCategory}
-                          onChange={(e) => {
-                            const category = e.target.value;
-                            setBrowseCategory(category);
-                            runSearch(browseMode, searchQuery, {
-                              ...browseOpts,
-                              category: category || null,
-                            });
-                          }}
+                          onChange={(e) => setBrowseCategory(e.target.value)}
                         >
                           <option value="">Any</option>
                           {(browseMeta?.categories ?? []).map((c) => (
@@ -13609,14 +14905,7 @@ export default function App() {
                               ? "Nexus mods tagged with this game version"
                               : undefined
                           }
-                          onChange={(e) => {
-                            const gameVersion = e.target.value;
-                            setBrowseVersion(gameVersion);
-                            runSearch(browseMode, searchQuery, {
-                              ...browseOpts,
-                              gameVersion: gameVersion || null,
-                            });
-                          }}
+                          onChange={(e) => setBrowseVersion(e.target.value)}
                         >
                           <option value="">Any</option>
                           {browseGameVersionOptions(
@@ -13948,6 +15237,39 @@ export default function App() {
                                   ) : (
                                     <button onClick={() => openMod(m, "info")}>Install</button>
                                   )
+                                ) : m.source === "steam" || m.source === "raftmodding" ? (
+                                  installedIds.has(m.id) ? (
+                                    <div className="list-row-actions">
+                                      <button
+                                        type="button"
+                                        className="danger"
+                                        onClick={() => void uninstallCatalogMod(m)}
+                                      >
+                                        Uninstall
+                                      </button>
+                                      <button
+                                        onClick={() =>
+                                          openMod(
+                                            m,
+                                            m.source === "raftmodding" ? "files" : "info",
+                                          )
+                                        }
+                                      >
+                                        {m.source === "raftmodding" ? "Files" : "View"}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="list-row-actions">
+                                      <button onClick={() => void quickInstallMod(m)}>
+                                        Install
+                                      </button>
+                                      {m.source === "raftmodding" && (
+                                        <button onClick={() => openMod(m, "files")}>
+                                          Files
+                                        </button>
+                                      )}
+                                    </div>
+                                  )
                                 ) : installedIds.has(m.id) ? (
                                   <div className="list-row-actions">
                                     <button
@@ -14095,6 +15417,7 @@ export default function App() {
               </>
             )}
           </ViewSwitch>
+          </section>
           </ParkedTabGate>
         </div>
         ) : null}
@@ -14128,6 +15451,13 @@ export default function App() {
             onRemoveDownload={(id) => removeOneDownload(id)}
             onPauseDownload={(id) => pauseOneDownload(id)}
             onResumeDownload={(id) => resumeOneDownload(id)}
+            onOpenSteamSubscribe={(publishedFileId) => {
+              if (publishedFileId > 0) {
+                void api
+                  .openSteamWorkshopSubscribe(publishedFileId)
+                  .catch((e) => setError(String(e)));
+              }
+            }}
             onAssistHost={handleAssistHost}
           />
           </ParkedTabGate>
@@ -14142,7 +15472,14 @@ export default function App() {
         >
           <ParkedTabGate active={tab === "tools"}>
           <ToolsErrorBoundary>
-            <ToolsWorkspace active={tab === "tools"} />
+            <ToolsWorkspace
+              active={tab === "tools"}
+              onGameModsChanged={(gameId) => {
+                if (activeGame?.id === gameId) {
+                  void refreshMods(gameId);
+                }
+              }}
+            />
           </ToolsErrorBoundary>
           </ParkedTabGate>
         </div>
@@ -14880,6 +16217,115 @@ export default function App() {
           onClose={() => setLoadDiagnosis(null)}
         />
       )}
+      {localWorkshopOpen && activeGame && (
+        <Modal
+          title="Import Steam Workshop Mods"
+          subtitle={`Subscribed Workshop items found locally for ${activeGame.title}.`}
+          onClose={() => {
+            if (!localWorkshopImporting) setLocalWorkshopOpen(false);
+          }}
+          footer={
+            <div className="modal-foot-actions">
+              <button
+                type="button"
+                className="linkish"
+                disabled={localWorkshopImporting}
+                onClick={() => setLocalWorkshopOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  localWorkshopScanning ||
+                  localWorkshopImporting ||
+                  localWorkshopSelected.size === 0
+                }
+                onClick={() => {
+                  const ids = Array.from(localWorkshopSelected);
+                  setLocalWorkshopImporting(true);
+                  setError(null);
+                  void api
+                    .importLocalSteamWorkshopMods(activeGame.id, ids)
+                    .then(async (staged) => {
+                      await refreshMods(activeGame.id);
+                      setLocalWorkshopOpen(false);
+                      setNotice({
+                        kind: "ok",
+                        message: `Imported ${staged.length} Steam Workshop mod(s).`,
+                      });
+                    })
+                    .catch((e) => setError(String(e)))
+                    .finally(() => setLocalWorkshopImporting(false));
+                }}
+              >
+                {localWorkshopImporting
+                  ? "Importing…"
+                  : `Import selected (${localWorkshopSelected.size})`}
+              </button>
+            </div>
+          }
+        >
+          {localWorkshopScanning ? (
+            <p className="note">Scanning Steam Workshop folders…</p>
+          ) : localWorkshopItems.length === 0 ? (
+            <p className="note">
+              No local Steam Workshop items were found for App ID{" "}
+              {activeGame.steam_workshop_app_id}.
+            </p>
+          ) : (
+            <ul className="list" style={{ maxHeight: "360px", overflowY: "auto" }}>
+              {localWorkshopItems.map((item) => {
+                const checked = localWorkshopSelected.has(item.published_file_id);
+                return (
+                  <li key={item.published_file_id}>
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.75rem",
+                        width: "100%",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={localWorkshopImporting}
+                        onChange={(e) => {
+                          setLocalWorkshopSelected((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) {
+                              next.add(item.published_file_id);
+                            } else {
+                              next.delete(item.published_file_id);
+                            }
+                            return next;
+                          });
+                        }}
+                      />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <strong>
+                          {item.title || `Workshop Item #${item.published_file_id}`}
+                          {item.already_staged ? (
+                            <span className="pill ok" style={{ marginLeft: "0.5rem" }}>
+                              Already staged
+                            </span>
+                          ) : null}
+                        </strong>
+                        <small style={{ display: "block" }}>
+                          {item.author ? `by ${item.author} · ` : ""}
+                          {formatBytes(item.local_size_bytes)}
+                        </small>
+                      </div>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Modal>
+      )}
       {importModalOpen && activeGame && (
         <Modal
           title="Import mod"
@@ -15146,6 +16592,10 @@ export default function App() {
           busy={Boolean(busy) || ignoreSaving}
           onClose={() => setRequirementsModal(null)}
           onAddSelected={(rows) => void queueSelectedRequirements(rows)}
+          onAddSelectedSteam={(rows) => void queueSelectedSteamRequirements(rows)}
+          onAddSelectedRaftmodding={(rows) =>
+            void queueSelectedRaftmoddingRequirements(rows)
+          }
           onEnable={(ids) => void enableStagedMods(ids)}
           onDisable={(ids) => void disableStagedMods(ids)}
           onIgnore={ignoreRequirement}
@@ -15158,6 +16608,44 @@ export default function App() {
           busy={Boolean(busy) || ignoreSaving}
           onClose={() => setIgnoredRequirementsOpen(false)}
           onUnignore={unignoreRequirement}
+        />
+      )}
+      {steamCmdSetupOpen && (
+        <SteamCmdSetupModal
+          status={steamCmdStatus}
+          busy={steamCmdBusy}
+          onClose={() => setSteamCmdSetupOpen(false)}
+          onInstall={async () => {
+            const status = await api.installSteamcmd();
+            setSteamCmdStatus(status);
+            return status;
+          }}
+          onSavePath={async (path) => {
+            const status = await api.setSteamcmdPath(path);
+            setSteamCmdStatus(status);
+            setSteamCmdPathInput(status.source === "custom" ? (status.path ?? "") : "");
+            return status;
+          }}
+          onLogin={async (args) => {
+            const res = await api.steamcmdLogin(args);
+            if (res.kind === "success") {
+              setSteamCmdStatus(res.status);
+            }
+            return res;
+          }}
+          onCancelLogin={() => api.steamcmdLoginCancel()}
+          onTestSession={async () => {
+            const res = await api.steamcmdTestSession();
+            if (res.kind === "success") {
+              setSteamCmdStatus(res.status);
+            }
+            return res;
+          }}
+          onLogout={async () => {
+            const status = await api.steamcmdLogout();
+            setSteamCmdStatus(status);
+            return status;
+          }}
         />
       )}
       {libraryDetail && gameModal === "info" && (
@@ -15183,6 +16671,13 @@ export default function App() {
               <>
                 <dt>mod.io game ID</dt>
                 <dd>{libraryDetail.game.modio_game_id}</dd>
+              </>
+            )}
+            {libraryDetail.game.steam_workshop_app_id != null &&
+              libraryDetail.game.steam_workshop_app_id > 0 && (
+              <>
+                <dt>Steam Workshop App ID</dt>
+                <dd>{libraryDetail.game.steam_workshop_app_id}</dd>
               </>
             )}
             <dt>Install</dt>
@@ -15271,6 +16766,23 @@ export default function App() {
                 placeholder="numeric id from mod.io"
                 inputMode="numeric"
               />
+            </label>
+            <label>
+              Steam Workshop App ID
+              <input
+                value={steamAppIdEdit}
+                onChange={(e) => setSteamAppIdEdit(e.target.value)}
+                placeholder="numeric Steam App ID (e.g. 294100)"
+                inputMode="numeric"
+              />
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={raftmoddingEdit}
+                onChange={(e) => setRaftmoddingEdit(e.target.checked)}
+              />
+              Enable RaftModding catalog (raftmodding.com)
             </label>
             {isUnrealPlugin(libraryDetail.game.plugin_id) && (
               <label>
@@ -16522,6 +18034,7 @@ export default function App() {
           game={installModalGame}
           coverSrc={gameCoverSrc(installModalGame)}
           progress={launcherInstalls[installModalGame.id] ?? null}
+          savedCollectionCount={librarySavedCollectionCounts[installModalGame.id] ?? 0}
           onClose={() => setInstallModalGame(null)}
           onRescan={() => void scan()}
           onInstallStarted={(res) => {
@@ -16529,6 +18042,19 @@ export default function App() {
           }}
           onCancelInstall={(jobId) => {
             void api.cancelLauncherInstall(jobId).catch((e) => setError(String(e)));
+          }}
+          onToggleFavorite={handleToggleLibraryFavorite}
+          onToggleHidden={handleToggleLibraryHidden}
+          onOpenExternalUrl={(url) => {
+            void openUrl(url).catch((e) => setError(String(e)));
+          }}
+          onOpenCollections={() => {
+            setLibraryDetail(null);
+            savedOpenRef.current += 1;
+            setSavedDetail(null);
+            setSavedDetailPending(false);
+            setLibraryTab("collections");
+            setTab("library");
           }}
         />
       )}

@@ -173,7 +173,7 @@ export const ToolsSkeleton = memo(function ToolsSkeleton() {
 /** Two-card placeholder for the top-level Tools workspace while status loads. */
 export const ToolsWorkspaceSkeleton = memo(function ToolsWorkspaceSkeleton() {
   return (
-    <section className="tools-workspace skeleton-region" aria-busy="true">
+    <section className="panel page-panel tools-workspace skeleton-region" aria-busy="true">
       <LoadingLabel>Loading tools</LoadingLabel>
       <div className="panel-head page-head">
         <h1>Tools</h1>

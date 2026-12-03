@@ -7,11 +7,18 @@
 //! <Install>/<Project>/Binaries/Win64|WinGDK/   # UE4SS, injectors
 //! ```
 
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 
 use anyhow::{bail, Context, Result};
 
-use super::{normalize_relative, GamePlugin, GamePluginInfo};
+use crate::config::Paths;
+
+use super::{
+    normalize_relative, ue4ss_tools, GamePlugin, GamePluginInfo, PluginToolActionResult,
+    PluginToolRecommendation, PluginToolStatus,
+};
 
 /// Roots that must not be peeled as archive wrappers for UE mods.
 pub const UE_PRESERVE_ROOTS: &[&str] = &[
@@ -395,7 +402,7 @@ pub fn ue_preflight_warnings(install_path: &Path, preferred_project: Option<&str
 
     if !has_ue4ss {
         warnings.push(format!(
-            "UE4SS not detected under {}/Binaries/{}. LogicMods and script mods need UE4SS (install separately).",
+            "UE4SS not detected under {}/Binaries/{}. LogicMods and script mods need UE4SS (install from the Tools modal).",
             layout.project_name, layout.binaries_platform
         ));
     }
@@ -495,6 +502,75 @@ macro_rules! ue_title_plugin {
 
             fn load_log_sources(&self, install_path: &Path) -> Vec<super::LogSource> {
                 super::log_sources::ue4ss_log_sources(install_path)
+            }
+
+            fn has_plugin_tools(&self) -> bool {
+                true
+            }
+
+            fn plugin_tools_status(
+                &self,
+                paths: &Paths,
+                game_id: &str,
+                install_path: &Path,
+            ) -> Vec<PluginToolStatus> {
+                ue4ss_tools::tools_status(paths, game_id, install_path, Some($project))
+            }
+
+            fn check_plugin_tool_updates<'a>(
+                &'a self,
+                paths: &'a Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
+                Box::pin(ue4ss_tools::check_tool_updates(
+                    paths,
+                    game_id,
+                    install_path,
+                    Some($project),
+                ))
+            }
+
+            fn install_plugin_tool<'a>(
+                &'a self,
+                paths: &'a Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+                Box::pin(ue4ss_tools::install_tool(
+                    paths,
+                    game_id,
+                    install_path,
+                    Some($project),
+                    tool_id,
+                ))
+            }
+
+            fn uninstall_plugin_tool<'a>(
+                &'a self,
+                paths: &'a Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+                let id = tool_id.to_string();
+                Box::pin(async move {
+                    ue4ss_tools::uninstall_tool(paths, game_id, install_path, Some($project), &id)
+                })
+            }
+
+            fn recommended_plugin_tools(
+                &self,
+                _paths: &Paths,
+                install_path: &Path,
+                content_roots: &[&Path],
+            ) -> Vec<PluginToolRecommendation> {
+                ue4ss_tools::recommended_tools(install_path, Some($project), content_roots)
+            }
+
+            fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+                ue4ss_tools::detect_staged_tool(content_root)
             }
         }
     };
@@ -712,6 +788,73 @@ impl GamePlugin for MarvelRivalsPlugin {
     fn load_log_sources(&self, install_path: &Path) -> Vec<super::LogSource> {
         super::log_sources::ue4ss_log_sources(&marvel_ue_install_root(install_path))
     }
+
+    fn has_plugin_tools(&self) -> bool {
+        true
+    }
+
+    fn plugin_tools_status(
+        &self,
+        paths: &Paths,
+        game_id: &str,
+        install_path: &Path,
+    ) -> Vec<PluginToolStatus> {
+        let root = marvel_ue_install_root(install_path);
+        ue4ss_tools::tools_status(paths, game_id, &root, Some("Marvel"))
+    }
+
+    fn check_plugin_tool_updates<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
+        let root = marvel_ue_install_root(install_path);
+        Box::pin(async move {
+            ue4ss_tools::check_tool_updates(paths, game_id, &root, Some("Marvel")).await
+        })
+    }
+
+    fn install_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        let root = marvel_ue_install_root(install_path);
+        Box::pin(async move {
+            ue4ss_tools::install_tool(paths, game_id, &root, Some("Marvel"), tool_id).await
+        })
+    }
+
+    fn uninstall_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        let root = marvel_ue_install_root(install_path);
+        let id = tool_id.to_string();
+        Box::pin(async move {
+            ue4ss_tools::uninstall_tool(paths, game_id, &root, Some("Marvel"), &id)
+        })
+    }
+
+    fn recommended_plugin_tools(
+        &self,
+        _paths: &Paths,
+        install_path: &Path,
+        content_roots: &[&Path],
+    ) -> Vec<PluginToolRecommendation> {
+        let root = marvel_ue_install_root(install_path);
+        ue4ss_tools::recommended_tools(&root, Some("Marvel"), content_roots)
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        ue4ss_tools::detect_staged_tool(content_root)
+    }
 }
 
 pub struct PavlovPlugin;
@@ -770,6 +913,75 @@ impl GamePlugin for PavlovPlugin {
     fn load_log_sources(&self, install_path: &Path) -> Vec<super::LogSource> {
         super::log_sources::ue4ss_log_sources(install_path)
     }
+
+    fn has_plugin_tools(&self) -> bool {
+        true
+    }
+
+    fn plugin_tools_status(
+        &self,
+        paths: &Paths,
+        game_id: &str,
+        install_path: &Path,
+    ) -> Vec<PluginToolStatus> {
+        ue4ss_tools::tools_status(paths, game_id, install_path, Some("Pavlov"))
+    }
+
+    fn check_plugin_tool_updates<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
+        Box::pin(ue4ss_tools::check_tool_updates(
+            paths,
+            game_id,
+            install_path,
+            Some("Pavlov"),
+        ))
+    }
+
+    fn install_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        Box::pin(ue4ss_tools::install_tool(
+            paths,
+            game_id,
+            install_path,
+            Some("Pavlov"),
+            tool_id,
+        ))
+    }
+
+    fn uninstall_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        let id = tool_id.to_string();
+        Box::pin(async move {
+            ue4ss_tools::uninstall_tool(paths, game_id, install_path, Some("Pavlov"), &id)
+        })
+    }
+
+    fn recommended_plugin_tools(
+        &self,
+        _paths: &Paths,
+        install_path: &Path,
+        content_roots: &[&Path],
+    ) -> Vec<PluginToolRecommendation> {
+        ue4ss_tools::recommended_tools(install_path, Some("Pavlov"), content_roots)
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        ue4ss_tools::detect_staged_tool(content_root)
+    }
 }
 
 /// Generic UE plugin: any install with detected (or overridden) project folder.
@@ -816,6 +1028,75 @@ impl GamePlugin for UnrealEnginePlugin {
 
     fn load_log_sources(&self, install_path: &Path) -> Vec<super::LogSource> {
         super::log_sources::ue4ss_log_sources(install_path)
+    }
+
+    fn has_plugin_tools(&self) -> bool {
+        true
+    }
+
+    fn plugin_tools_status(
+        &self,
+        paths: &Paths,
+        game_id: &str,
+        install_path: &Path,
+    ) -> Vec<PluginToolStatus> {
+        ue4ss_tools::tools_status(paths, game_id, install_path, None)
+    }
+
+    fn check_plugin_tool_updates<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
+        Box::pin(ue4ss_tools::check_tool_updates(
+            paths,
+            game_id,
+            install_path,
+            None,
+        ))
+    }
+
+    fn install_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        Box::pin(ue4ss_tools::install_tool(
+            paths,
+            game_id,
+            install_path,
+            None,
+            tool_id,
+        ))
+    }
+
+    fn uninstall_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        let id = tool_id.to_string();
+        Box::pin(async move {
+            ue4ss_tools::uninstall_tool(paths, game_id, install_path, None, &id)
+        })
+    }
+
+    fn recommended_plugin_tools(
+        &self,
+        _paths: &Paths,
+        install_path: &Path,
+        content_roots: &[&Path],
+    ) -> Vec<PluginToolRecommendation> {
+        ue4ss_tools::recommended_tools(install_path, None, content_roots)
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        ue4ss_tools::detect_staged_tool(content_root)
     }
 }
 
@@ -1019,5 +1300,40 @@ mod tests {
                 .unwrap(),
             PathBuf::from("/game/Stalker2/Content/Paks/LogicMods/Bp.pak")
         );
+    }
+
+    #[test]
+    fn ue_plugins_expose_ue4ss_tools() {
+        let ue_ids = [
+            "stalker2heartofchornobyl",
+            "palworld",
+            "hogwartslegacy",
+            "readyornot",
+            "subnautica2",
+            "deeprockgalactic",
+            "marvelrivals",
+            "pavlov",
+            "unreal",
+            "oblivionremastered",
+        ];
+        let summaries = crate::games::list_plugins();
+        for id in ue_ids {
+            let summary = summaries
+                .iter()
+                .find(|s| s.info.id == id)
+                .unwrap_or_else(|| panic!("missing plugin {id}"));
+            assert!(summary.has_tools, "expected has_tools=true for {id}");
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = Paths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let tools = PalworldPlugin.plugin_tools_status(&paths, "", tmp.path());
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].id, ue4ss_tools::TOOL_UE4SS);
+        assert_eq!(tools[1].id, ue4ss_tools::TOOL_UE4SS_EXPERIMENTAL);
     }
 }

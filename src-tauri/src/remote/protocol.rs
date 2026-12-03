@@ -223,6 +223,8 @@ pub struct RemoteAccountSummary {
     pub nexus_connected: bool,
     pub nexus_user: Option<serde_json::Value>,
     pub modio_connected: bool,
+    #[serde(default)]
+    pub steam_connected: bool,
     pub p2p_display_name: String,
     pub p2p_profile_picture: Option<String>,
     pub theme: String,
@@ -241,6 +243,8 @@ pub struct RemoteAccountSecrets {
     pub nexus_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modio_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_api_key: Option<String>,
 }
 
 impl Drop for RemoteAccountSecrets {
@@ -249,6 +253,9 @@ impl Drop for RemoteAccountSecrets {
             k.zeroize();
         }
         if let Some(k) = self.modio_api_key.as_mut() {
+            k.zeroize();
+        }
+        if let Some(k) = self.steam_api_key.as_mut() {
             k.zeroize();
         }
     }
@@ -315,6 +322,24 @@ pub enum RemoteDownloadRequest {
         modio_game_id: u32,
         mod_id: u64,
         file_id: Option<u64>,
+    },
+    SteamMod {
+        game_id: String,
+        app_id: u32,
+        published_file_id: u64,
+        name: Option<String>,
+    },
+    SteamCollection {
+        game_id: String,
+        app_id: u32,
+        collection_id: u64,
+        name: Option<String>,
+    },
+    RaftmoddingMod {
+        game_id: String,
+        mod_slug: String,
+        version_id: Option<u64>,
+        name: Option<String>,
     },
     NexusCollection {
         game_id: String,

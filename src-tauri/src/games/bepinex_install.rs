@@ -68,17 +68,27 @@ fn build_homepage(build: BepInExBuild) -> String {
 }
 
 fn build_status(
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     build: BepInExBuild,
     latest_version: Option<&str>,
 ) -> PluginToolStatus {
-    let installed = bepinex_present(install_path);
+    let on_disk = bepinex_present(install_path);
+    let staged = crate::mods::find_staged_file_backed_plugin_tool(paths, game_id, TOOL_BEPINEX);
+    let installed = on_disk || staged.is_some();
     let state = load_state(install_path);
-    let installed_version = if installed {
-        state.version.clone().or_else(|| match build {
-            BepInExBuild::Github { tag, .. } => Some(tag.to_string()),
-            BepInExBuild::Thunderstore { .. } => None,
-        })
+    let installed_version = if on_disk {
+        state
+            .version
+            .clone()
+            .or_else(|| staged.as_ref().and_then(|m| m.version.clone()))
+            .or_else(|| match build {
+                BepInExBuild::Github { tag, .. } => Some(tag.to_string()),
+                BepInExBuild::Thunderstore { .. } => None,
+            })
+    } else if let Some(m) = staged.as_ref() {
+        m.version.clone()
     } else {
         None
     };
@@ -101,12 +111,19 @@ fn build_status(
     if matches!(build, BepInExBuild::Github { il2cpp: true, .. }) {
         notes.push("First launch generates IL2CPP interop assemblies.".into());
     }
-    if installed && state.installed_files.is_empty() {
+    if on_disk && state.installed_files.is_empty() && staged.is_none() {
         notes.push(
             "Detected an existing BepInEx install. Reinstalling or uninstalling will preserve BepInEx/plugins and BepInEx/config."
                 .into(),
         );
     }
+    let status_detail = if on_disk {
+        Some("BepInEx core detected in the game folder.".into())
+    } else if staged.is_some() {
+        Some("Staged in Emperor (deploy mods to apply to the game folder).".into())
+    } else {
+        None
+    };
     PluginToolStatus {
         id: TOOL_BEPINEX.into(),
         name: build_display_name(build),
@@ -116,26 +133,24 @@ fn build_status(
         installed_version,
         latest_version: latest_version.map(str::to_string),
         update_available,
-        status_detail: if installed {
-            Some("BepInEx core detected in the game folder.".into())
-        } else {
-            None
-        },
+        status_detail,
         notes,
         can_uninstall: installed,
     }
 }
 
 pub fn tools_status(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     build: BepInExBuild,
 ) -> Vec<PluginToolStatus> {
-    vec![build_status(install_path, build, None)]
+    vec![build_status(paths, game_id, install_path, build, None)]
 }
 
 pub async fn check_tool_updates(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     build: BepInExBuild,
 ) -> Result<Vec<PluginToolStatus>> {
@@ -159,11 +174,18 @@ pub async fn check_tool_updates(
                 .map(|v| v.version_number.clone())
         }
     };
-    Ok(vec![build_status(install_path, build, latest.as_deref())])
+    Ok(vec![build_status(
+        paths,
+        game_id,
+        install_path,
+        build,
+        latest.as_deref(),
+    )])
 }
 
 pub async fn install_tool(
     paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     build: BepInExBuild,
     tool_id: &str,
@@ -195,7 +217,16 @@ pub async fn install_tool(
     if matches!(build, BepInExBuild::Github { il2cpp: true, .. }) {
         message.push_str(" The first launch generates interop assemblies.");
     }
-    let tool = build_status(install_path, build, Some(&version));
+    let _ = crate::mods::sync_installed_plugin_tool_tracker(
+        paths,
+        game_id,
+        TOOL_BEPINEX,
+        &build_display_name(build),
+        "",
+        Some(version.clone()),
+        true,
+    );
+    let tool = build_status(paths, game_id, install_path, build, Some(&version));
     Ok(PluginToolActionResult {
         tool,
         message,
@@ -204,7 +235,8 @@ pub async fn install_tool(
 }
 
 pub fn uninstall_tool(
-    _paths: &Paths,
+    paths: &Paths,
+    game_id: &str,
     install_path: &Path,
     build: BepInExBuild,
     tool_id: &str,
@@ -265,8 +297,9 @@ pub fn uninstall_tool(
         }
     }
     remove_state(install_path);
+    let _ = crate::mods::remove_plugin_tool_mod(paths, game_id, TOOL_BEPINEX);
 
-    let tool = build_status(install_path, build, None);
+    let tool = build_status(paths, game_id, install_path, build, None);
     Ok(PluginToolActionResult {
         tool,
         message: "Uninstalled BepInEx (preserved BepInEx/plugins and BepInEx/config).".into(),
@@ -397,7 +430,7 @@ mod tests {
 
         assert!(recommended_tools(&install, &[mod_root.as_path()], build, |_| false).is_empty());
 
-        let res = uninstall_tool(&paths, &install, build, TOOL_BEPINEX).unwrap();
+        let res = uninstall_tool(&paths, "game-bep-test", &install, build, TOOL_BEPINEX).unwrap();
         assert!(!res.tool.installed);
         assert!(!install.join("winhttp.dll").exists());
         assert!(install.join("BepInEx/plugins/UserMod.dll").is_file());

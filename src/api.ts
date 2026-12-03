@@ -50,6 +50,12 @@ import type {
   MissingRequirements,
   ModioFileInfo,
   ModioModDetail,
+  RmModDetail,
+  SteamWorkshopItem,
+  SteamWorkshopCollectionDetail,
+  SteamCmdLoginResult,
+  SteamCmdStatus,
+  LocalWorkshopItem,
   FomodInstallerView,
   FomodSelection,
   ModOptionSelection,
@@ -86,6 +92,7 @@ import type {
   AutoHdrVkConfig,
   GameToolOverrides,
   GameToolsResponse,
+  GamePluginToolsGroup,
   PluginToolStatus,
   PluginToolActionResult,
   PluginToolRecommendation,
@@ -172,6 +179,15 @@ export const api = {
     invoke<LauncherInstallResult>("request_launcher_install", { request }),
   cancelLauncherInstall: (jobId: string) =>
     invoke<void>("cancel_launcher_install", { jobId }),
+  setLibraryGameOverride: (
+    gameId: string,
+    override: { favorite?: boolean | null; hidden?: boolean | null },
+  ) =>
+    invoke<void>("set_library_game_override", {
+      gameId,
+      favorite: override.favorite ?? null,
+      hidden: override.hidden ?? null,
+    }),
   getSteamSyncStatus: () => invoke<SteamSyncStatus>("get_steam_sync_status"),
   setSteamSyncConfig: (args: {
     steamIdOverride: string | null;
@@ -199,6 +215,8 @@ export const api = {
     projectName?: string | null;
     thunderstoreCommunity?: string | null;
     modioGameId?: number | null;
+    steamWorkshopAppId?: number | null;
+    raftmoddingEnabled?: boolean | null;
   }) => invoke<ManagedGame>("manage_game", game),
   updateManagedGame: (args: {
     id: string;
@@ -206,6 +224,8 @@ export const api = {
     projectName?: string | null;
     thunderstoreCommunity?: string | null;
     modioGameId?: number | null;
+    steamWorkshopAppId?: number | null;
+    raftmoddingEnabled?: boolean | null;
   }) => invoke<ManagedGame>("update_managed_game", args),
   setGameVersion: (id: string, version: string | null) =>
     invoke<ManagedGame>("set_game_version", { id, version }),
@@ -236,12 +256,17 @@ export const api = {
       installPath,
       projectName: projectName ?? null,
     }),
-  suggestCatalogIds: (title: string) =>
-    invoke<CatalogSuggestion>("suggest_catalog_ids", { title }),
+  suggestCatalogIds: (title: string, installPath?: string | null) =>
+    invoke<CatalogSuggestion>("suggest_catalog_ids", {
+      title,
+      installPath: installPath ?? null,
+    }),
   suggestCatalogIdsBatch: (requests: CatalogSuggestRequest[]) =>
     invoke<Record<string, CatalogSuggestion>>("suggest_catalog_ids_batch", {
       requests,
     }),
+  backfillSteamWorkshopCatalogs: () =>
+    invoke<ManagedGame[]>("backfill_steam_workshop_catalogs"),
   unmanageGame: (id: string) => invoke<void>("unmanage_game", { id }),
   getUnmanageCollectionStatus: (gameId: string) =>
     invoke<{
@@ -317,6 +342,55 @@ export const api = {
     version?: string | null;
     installDeps?: boolean | null;
   }) => invoke<StagedMod[]>("download_modio_mod", args),
+  getSteamWorkshopMod: (publishedFileId: number) =>
+    invoke<SteamWorkshopItem>("get_steam_workshop_mod", { publishedFileId }),
+  getSteamWorkshopCollection: (collectionId: number) =>
+    invoke<SteamWorkshopCollectionDetail>("get_steam_workshop_collection", {
+      collectionId,
+    }),
+  checkSteamcmdStatus: () => invoke<SteamCmdStatus>("check_steamcmd_status"),
+  installSteamcmd: () => invoke<SteamCmdStatus>("install_steamcmd"),
+  setSteamcmdPath: (path: string | null) =>
+    invoke<SteamCmdStatus>("set_steamcmd_path", { path }),
+  steamcmdLogin: (args: {
+    username: string;
+    password: string;
+    guardCode?: string | null;
+  }) => invoke<SteamCmdLoginResult>("steamcmd_login", args),
+  steamcmdLoginCancel: () => invoke<void>("steamcmd_login_cancel"),
+  steamcmdTestSession: () =>
+    invoke<SteamCmdLoginResult>("steamcmd_test_session"),
+  steamcmdLogout: () => invoke<SteamCmdStatus>("steamcmd_logout"),
+  openSteamWorkshopSubscribe: (publishedFileId: number) =>
+    invoke<void>("open_steam_workshop_subscribe", { publishedFileId }),
+  scanLocalSteamWorkshop: (gameId: string) =>
+    invoke<LocalWorkshopItem[]>("scan_local_steam_workshop", { gameId }),
+  importLocalSteamWorkshopMods: (gameId: string, publishedFileIds: number[]) =>
+    invoke<StagedMod[]>("import_local_steam_workshop_mods", {
+      gameId,
+      publishedFileIds,
+    }),
+  downloadSteamWorkshopMod: (args: {
+    gameId: string;
+    appId: number;
+    publishedFileId: number;
+    name: string;
+    installDeps?: boolean | null;
+  }) => invoke<StagedMod[]>("download_steam_workshop_mod", args),
+  downloadSteamWorkshopCollection: (args: {
+    gameId: string;
+    appId: number;
+    collectionId: number;
+  }) => invoke<InstalledCollection>("download_steam_workshop_collection", args),
+  getRaftmoddingMod: (slug: string) =>
+    invoke<RmModDetail>("get_raftmodding_mod", { slug }),
+  downloadRaftmoddingMod: (args: {
+    gameId: string;
+    modSlug: string;
+    versionId?: number | null;
+    name?: string | null;
+    version?: string | null;
+  }) => invoke<StagedMod>("download_raftmodding_mod", args),
   getMod: (domain: string, modId: number) =>
     invoke<ModDetail>("get_mod", { domain, modId }),
   missingNexusRequirements: (gameId: string, stagedId?: string | null) =>
@@ -334,6 +408,28 @@ export const api = {
       gameId: args.gameId,
       domain: args.domain,
       modId: args.modId,
+      name: args.name,
+    }),
+  steamModRequirements: (args: {
+    gameId: string;
+    appId: number;
+    publishedFileId: number;
+    name: string;
+  }) =>
+    invoke<MissingRequirements>("steam_mod_requirements", {
+      gameId: args.gameId,
+      appId: args.appId,
+      publishedFileId: args.publishedFileId,
+      name: args.name,
+    }),
+  raftmoddingModRequirements: (args: {
+    gameId: string;
+    modSlug: string;
+    name: string;
+  }) =>
+    invoke<MissingRequirements>("raftmodding_mod_requirements", {
+      gameId: args.gameId,
+      modSlug: args.modSlug,
       name: args.name,
     }),
   linkStagedRequirements: (
@@ -741,6 +837,7 @@ export const api = {
   detectGameExecutables: (gameId: string) =>
     invoke<string[]>("detect_game_executables", { gameId }),
   getGameTools: (gameId: string) => invoke<GameToolsResponse>("get_game_tools", { gameId }),
+  getAllGamePluginTools: () => invoke<GamePluginToolsGroup[]>("get_all_game_plugin_tools"),
   setGameTools: (gameId: string, overrides: GameToolOverrides) =>
     invoke<GameToolsResponse>("set_game_tools", {
       request: { game_id: gameId, overrides },
@@ -872,6 +969,7 @@ export const api = {
 
   // Mobile-side discovery, pairing & iroh remote sync
   discoverLanDesktops: () => invoke<DiscoveredDesktop[]>("discover_lan_desktops"),
+  scanPairingQr: () => invoke<string | null>("scan_pairing_qr"),
   pairWithDesktop: (args: {
     desktopEndpointId: string;
     lanAddrs: string[];

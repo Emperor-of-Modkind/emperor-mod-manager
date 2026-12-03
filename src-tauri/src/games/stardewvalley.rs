@@ -117,30 +117,35 @@ impl GamePlugin for StardewValleyPlugin {
     fn plugin_tools_status(
         &self,
         paths: &Paths,
-        _game_id: &str,
+        game_id: &str,
         install_path: &Path,
     ) -> Vec<PluginToolStatus> {
-        super::smapi_install::tools_status(paths, install_path)
+        super::smapi_install::tools_status(paths, game_id, install_path)
     }
 
     fn check_plugin_tool_updates<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
-        Box::pin(super::smapi_install::check_tool_updates(paths, install_path))
+        Box::pin(super::smapi_install::check_tool_updates(
+            paths,
+            game_id,
+            install_path,
+        ))
     }
 
     fn install_plugin_tool<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
         tool_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
         Box::pin(super::smapi_install::install_tool(
             paths,
+            game_id,
             install_path,
             tool_id,
         ))
@@ -149,12 +154,14 @@ impl GamePlugin for StardewValleyPlugin {
     fn uninstall_plugin_tool<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
         tool_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
         let id = tool_id.to_string();
-        Box::pin(async move { super::smapi_install::uninstall_tool(paths, install_path, &id) })
+        Box::pin(async move {
+            super::smapi_install::uninstall_tool(paths, game_id, install_path, &id)
+        })
     }
 
     fn recommended_plugin_tools(
@@ -166,6 +173,14 @@ impl GamePlugin for StardewValleyPlugin {
         super::smapi_install::recommended_tools(install_path, content_roots, |root| {
             self.allows_empty_deploy(root)
         })
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        if looks_like_smapi_installer(content_root) {
+            Some(super::smapi_install::TOOL_SMAPI)
+        } else {
+            None
+        }
     }
 }
 

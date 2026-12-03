@@ -43,6 +43,15 @@ function shareModKey(m: ShareModEntry): string | null {
     if (!m.game_id || !m.mod_id) return null;
     return `modio:${m.game_id}:${m.mod_id}`;
   }
+  if (m.s === "steam") {
+    if (!m.game_id || !m.mod_id) return null;
+    return `steam:${m.game_id}:${m.mod_id}`;
+  }
+  if (m.s === "raftmodding") {
+    const slug = m.name?.trim().toLowerCase();
+    if (!slug) return null;
+    return `raftmodding:${slug}`;
+  }
   return null;
 }
 

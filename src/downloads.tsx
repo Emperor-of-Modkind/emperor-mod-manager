@@ -90,6 +90,8 @@ function statusLabel(status: string): string {
       return "Downloading";
     case "extracting":
       return "Installing";
+    case "awaiting_steam_subscribe":
+      return "Waiting for Steam subscribe";
     case "paused":
       return "Paused";
     case "staged":
@@ -132,6 +134,9 @@ function formatEta(seconds: number): string {
 function progressDetail(d: DownloadItem): string {
   if (d.status === "extracting") {
     return "Installing…";
+  }
+  if (d.status === "awaiting_steam_subscribe") {
+    return "Click Subscribe in Steam to finish downloading";
   }
   const parts: string[] = [];
   if (d.bytes_total != null && d.bytes_total > 0) {
@@ -177,6 +182,7 @@ type DownloadsWorkspaceProps = {
   onRemoveDownload: (id: string) => void;
   onPauseDownload: (id: string) => void;
   onResumeDownload: (id: string) => void;
+  onOpenSteamSubscribe?: (publishedFileId: number) => void;
   onAssistHost: (el: HTMLDivElement | null) => void;
 };
 
@@ -205,6 +211,7 @@ export const DownloadsWorkspace = memo(function DownloadsWorkspace(
     onRemoveDownload,
     onPauseDownload,
     onResumeDownload,
+    onOpenSteamSubscribe,
     onAssistHost,
   } = props;
 
@@ -244,6 +251,7 @@ export const DownloadsWorkspace = memo(function DownloadsWorkspace(
         (d) =>
           d.status === "downloading" ||
           d.status === "extracting" ||
+          d.status === "awaiting_steam_subscribe" ||
           d.status === "paused",
       ),
     [downloads],
@@ -281,6 +289,7 @@ export const DownloadsWorkspace = memo(function DownloadsWorkspace(
         d.status === "queued" ||
         d.status === "downloading" ||
         d.status === "extracting" ||
+        d.status === "awaiting_steam_subscribe" ||
         d.status === "paused",
     ).length;
     const label = members.find((d) => d.batch_label)?.batch_label ?? null;
@@ -403,6 +412,20 @@ export const DownloadsWorkspace = memo(function DownloadsWorkspace(
                       ) : null}
                     </div>
                     <div className="downloads-active-actions">
+                      {d.status === "awaiting_steam_subscribe" &&
+                      d.page?.source === "steam" &&
+                      onOpenSteamSubscribe ? (() => {
+                        const pubId = d.page.published_file_id;
+                        return (
+                          <button
+                            type="button"
+                            className="downloads-control-one"
+                            onClick={() => onOpenSteamSubscribe(pubId)}
+                          >
+                            Open Steam page
+                          </button>
+                        );
+                      })() : null}
                       <button
                         type="button"
                         className="downloads-control-one"

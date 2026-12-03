@@ -1,5 +1,6 @@
 //! Uninstalled Lutris library discovery from `~/.local/share/lutris/pga.db` (Linux).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
@@ -42,27 +43,40 @@ pub fn scan_lutris_db(db_path: &Path, cover_dir: &Path) -> Option<LibrarySection
         .unwrap_or(0)
         .max(0) as usize;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT slug, name, service, platform FROM games \
-             WHERE COALESCE(installed, 0) = 0 AND slug IS NOT NULL AND name IS NOT NULL",
-        )
-        .ok()?;
+    let columns = table_columns(&conn, "games");
+    let col_year = if columns.contains("year") { "year" } else { "NULL" };
+    let col_playtime = if columns.contains("playtime") { "playtime" } else { "NULL" };
+    let col_lastplayed = if columns.contains("lastplayed") { "lastplayed" } else { "NULL" };
+    let col_hidden = if columns.contains("hidden") { "COALESCE(hidden, 0)" } else { "0" };
+    let col_id = if columns.contains("id") { "id" } else { "NULL" };
+
+    let categories_by_game = load_lutris_categories(&conn);
+
+    let sql = format!(
+        "SELECT {col_id}, slug, name, service, platform, {col_year}, {col_playtime}, {col_lastplayed}, {col_hidden} \
+         FROM games WHERE COALESCE(installed, 0) = 0 AND slug IS NOT NULL AND name IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
 
     let rows = stmt
         .query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<f64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, i64>(8).unwrap_or(0),
             ))
         })
         .ok()?;
 
     let mut games: Vec<LibraryGame> = Vec::new();
     for row in rows.flatten() {
-        let (slug, title, service, platform) = row;
+        let (row_id, slug, title, service, platform, year, playtime_hrs, lastplayed, hidden_col) = row;
         let slug = slug.trim().to_string();
         let title = title.trim().to_string();
         if slug.is_empty() || title.is_empty() {
@@ -77,9 +91,9 @@ pub fn scan_lutris_db(db_path: &Path, cover_dir: &Path) -> Option<LibrarySection
             lutris_service: service.filter(|s| !s.trim().is_empty()),
             ..LibraryGameMeta::default()
         };
-        games.push(finish_library_game(
+        let mut game = finish_library_game(
             LibrarySource::Lutris,
-            slug,
+            slug.clone(),
             title,
             cover_path,
             None,
@@ -87,7 +101,30 @@ pub fn scan_lutris_db(db_path: &Path, cover_dir: &Path) -> Option<LibrarySection
             platforms,
             false,
             metadata,
-        ));
+        );
+        game.release_year = year
+            .filter(|&y| (1970..=2100).contains(&y))
+            .map(|y| y as u16);
+        game.playtime_minutes = playtime_hrs
+            .filter(|&h| h > 0.0)
+            .map(|h| (h * 60.0).round() as u32);
+        game.last_played = lastplayed.filter(|&ts| ts > 0);
+        game.is_hidden = hidden_col != 0;
+        game.store_url = Some(format!("https://lutris.net/games/{slug}"));
+        if let Some(gid) = row_id {
+            if let Some(cats) = categories_by_game.get(&gid) {
+                for c in cats {
+                    if c.eq_ignore_ascii_case("favorite") {
+                        game.is_favorite = true;
+                    } else if c.eq_ignore_ascii_case(".hidden") || c.eq_ignore_ascii_case("hidden") {
+                        game.is_hidden = true;
+                    } else if !c.starts_with('.') {
+                        game.collections.push(c.clone());
+                    }
+                }
+            }
+        }
+        games.push(game);
     }
 
     if total_owned == 0 && games.is_empty() {
@@ -100,7 +137,47 @@ pub fn scan_lutris_db(db_path: &Path, cover_dir: &Path) -> Option<LibrarySection
         total_owned: total_owned.max(games.len()),
         games,
         warning: None,
+        free_disk_bytes: None,
     })
+}
+
+fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return cols;
+    };
+    if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
+        for name in rows.flatten() {
+            cols.insert(name.to_ascii_lowercase());
+        }
+    }
+    cols
+}
+
+fn load_lutris_categories(conn: &Connection) -> HashMap<i64, Vec<String>> {
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT gc.game_id, c.name \
+         FROM games_categories gc \
+         JOIN categories c ON c.id = gc.category_id \
+         WHERE c.name IS NOT NULL",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    }) {
+        for (game_id, name) in rows.flatten() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                let entry = map.entry(game_id).or_default();
+                if !entry.iter().any(|e| e == trimmed) {
+                    entry.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    map
 }
 
 fn resolve_lutris_cover(cover_dir: &Path, slug: &str) -> Option<String> {
@@ -128,20 +205,34 @@ mod tests {
 
         let conn = Connection::open(&db_path).unwrap();
         conn.execute(
-            "CREATE TABLE games (id INTEGER PRIMARY KEY, slug TEXT, name TEXT, service TEXT, platform TEXT, installed INTEGER)",
+            "CREATE TABLE games (id INTEGER PRIMARY KEY, slug TEXT, name TEXT, service TEXT, platform TEXT, installed INTEGER, year INTEGER, playtime REAL, lastplayed INTEGER, hidden INTEGER)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO games (slug, name, service, platform, installed) VALUES ('witcher-3', 'The Witcher 3: Wild Hunt', 'gog', 'Windows', 0)",
+            "CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO games (slug, name, service, platform, installed) VALUES ('hades', 'Hades', 'steam', 'Windows', 1)",
+            "CREATE TABLE games_categories (game_id INTEGER, category_id INTEGER)",
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, slug, name, service, platform, installed, year, playtime, lastplayed, hidden) VALUES (1, 'witcher-3', 'The Witcher 3: Wild Hunt', 'gog', 'Windows', 0, 2015, 12.5, 1700000000, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, slug, name, service, platform, installed) VALUES (2, 'hades', 'Hades', 'steam', 'Windows', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO categories (id, name) VALUES (1, 'favorite'), (2, 'RPGs')", [])
+            .unwrap();
+        conn.execute("INSERT INTO games_categories (game_id, category_id) VALUES (1, 1), (1, 2)", [])
+            .unwrap();
         drop(conn);
 
         let section = scan_lutris_db(&db_path, &cover_dir).unwrap();
@@ -150,5 +241,10 @@ mod tests {
         assert_eq!(section.games[0].title, "The Witcher 3: Wild Hunt");
         assert_eq!(section.games[0].external_id, "witcher-3");
         assert!(section.games[0].cover_path.is_some());
+        assert_eq!(section.games[0].release_year, Some(2015));
+        assert_eq!(section.games[0].playtime_minutes, Some(750));
+        assert_eq!(section.games[0].last_played, Some(1700000000));
+        assert!(section.games[0].is_favorite);
+        assert_eq!(section.games[0].collections, vec!["RPGs"]);
     }
 }

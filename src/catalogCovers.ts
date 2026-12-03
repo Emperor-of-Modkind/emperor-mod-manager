@@ -37,7 +37,7 @@ function firstDomain(
   return null;
 }
 
-function firstModioId(
+function firstPositiveId(
   ...values: (number | null | undefined)[]
 ): number | null {
   for (const value of values) {
@@ -114,21 +114,32 @@ export function catalogCoverRequests(
       managedMatch?.nexus_domain,
       suggestion?.nexus_domain,
     );
-    const modio = firstModioId(
+    const modio = firstPositiveId(
       managedMatch?.modio_game_id,
       suggestion?.modio_game_id,
+    );
+    const steamAppId = firstPositiveId(
+      managedMatch?.steam_workshop_app_id,
+      suggestion?.steam_workshop_app_id,
+    );
+    const raftmodding = Boolean(
+      managedMatch?.raftmodding_enabled ||
+        suggestion?.raftmodding_enabled ||
+        game.plugin_id === "raft",
     );
     const coverPath =
       game.cover_path ||
       (managedMatch && !game.cover_url ? managedMatch.cover_path : null);
     const coverUrl = game.cover_url || managedMatch?.cover_url || null;
     if (!needsCatalogPoster(coverPath, coverUrl, game.icon_path)) continue;
-    if (!domain && modio == null) continue;
+    if (!domain && modio == null && steamAppId == null && !raftmodding) continue;
     seen.add(game.id);
     requests.push({
       id: game.id,
       nexus_domain: domain,
       modio_game_id: modio,
+      steam_workshop_app_id: steamAppId,
+      raftmodding_enabled: raftmodding,
       icon_path: game.icon_path ?? null,
     });
   }
@@ -136,13 +147,24 @@ export function catalogCoverRequests(
     if (seen.has(game.id)) continue;
     const suggestion = suggestions?.[game.id];
     const domain = firstDomain(game.nexus_domain, suggestion?.nexus_domain);
-    const modio = firstModioId(game.modio_game_id, suggestion?.modio_game_id);
+    const modio = firstPositiveId(game.modio_game_id, suggestion?.modio_game_id);
+    const steamAppId = firstPositiveId(
+      game.steam_workshop_app_id,
+      suggestion?.steam_workshop_app_id,
+    );
+    const raftmodding = Boolean(
+      game.raftmodding_enabled ||
+        suggestion?.raftmodding_enabled ||
+        game.plugin_id === "raft",
+    );
     if (!needsCatalogPoster(game.cover_path, game.cover_url, null)) continue;
-    if (!domain && modio == null) continue;
+    if (!domain && modio == null && steamAppId == null && !raftmodding) continue;
     requests.push({
       id: game.id,
       nexus_domain: domain,
       modio_game_id: modio,
+      steam_workshop_app_id: steamAppId,
+      raftmodding_enabled: raftmodding,
       icon_path: null,
     });
   }
@@ -174,14 +196,22 @@ export function collectionCatalogCoverRequests(
       ...group.collections.map((c) => c.game.nexus_domain),
       pluginDomain,
     );
-    const modio = firstModioId(
+    const modio = firstPositiveId(
       ...group.collections.map((c) => c.game.modio_game_id),
     );
-    if (!domain && modio == null) continue;
+    const steamAppId = firstPositiveId(
+      ...group.collections.map((c) => c.game.steam_workshop_app_id),
+    );
+    const raftmodding = group.collections.some(
+      (c) => Boolean(c.game.raftmodding_enabled) || c.game.plugin_id === "raft",
+    );
+    if (!domain && modio == null && steamAppId == null && !raftmodding) continue;
     requests.push({
       id: `${COLLECTION_COVER_PREFIX}${group.key}`,
       nexus_domain: domain,
       modio_game_id: modio,
+      steam_workshop_app_id: steamAppId,
+      raftmodding_enabled: raftmodding,
       icon_path: null,
     });
   }
@@ -189,7 +219,7 @@ export function collectionCatalogCoverRequests(
 }
 
 export function catalogCoverRequestKey(req: CatalogCoverRequest): string {
-  return `${req.id}:${req.nexus_domain ?? ""}:${req.modio_game_id ?? ""}`;
+  return `${req.id}:${req.nexus_domain ?? ""}:${req.modio_game_id ?? ""}:${req.steam_workshop_app_id ?? ""}:${req.raftmodding_enabled ? "1" : ""}`;
 }
 
 export function mergeCollectionCatalogCovers(

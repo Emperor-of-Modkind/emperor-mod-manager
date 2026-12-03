@@ -10,6 +10,7 @@ export type CatalogMatchSubmit = {
   nexusDomain: string;
   thunderstoreCommunity: string;
   modioGameId: number | null;
+  steamWorkshopAppId?: number | null;
   projectName: string | null;
 };
 
@@ -67,6 +68,7 @@ export function CatalogMatchDialog({
   const [domain, setDomain] = useState("");
   const [community, setCommunity] = useState("");
   const [modioId, setModioId] = useState("");
+  const [steamAppId, setSteamAppId] = useState("");
   const [project, setProject] = useState(initialProject);
 
   useEffect(() => {
@@ -75,6 +77,12 @@ export function CatalogMatchDialog({
     setModioId(
       suggestion?.modio_game_id != null && suggestion.modio_game_id > 0
         ? String(suggestion.modio_game_id)
+        : "",
+    );
+    setSteamAppId(
+      suggestion?.steam_workshop_app_id != null &&
+        suggestion.steam_workshop_app_id > 0
+        ? String(suggestion.steam_workshop_app_id)
         : "",
     );
   }, [suggestion, game.nexus_domain]);
@@ -87,7 +95,8 @@ export function CatalogMatchDialog({
   const hasHit = Boolean(
     domain.trim() ||
       community.trim() ||
-      (Number.parseInt(modioId.trim(), 10) > 0),
+      Number.parseInt(modioId.trim(), 10) > 0 ||
+      Number.parseInt(steamAppId.trim(), 10) > 0,
   );
 
   function applyCandidate(row: FlatCandidate) {
@@ -106,13 +115,23 @@ export function CatalogMatchDialog({
     const midRaw = modioId.trim();
     const parsed = midRaw ? Number.parseInt(midRaw, 10) : 0;
     const modioGameId = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-    if (!nexusDomain && !thunderstoreCommunity && modioGameId == null) {
+    const steamRaw = steamAppId.trim();
+    const parsedSteam = steamRaw ? Number.parseInt(steamRaw, 10) : 0;
+    const steamWorkshopAppId =
+      Number.isFinite(parsedSteam) && parsedSteam > 0 ? parsedSteam : null;
+    if (
+      !nexusDomain &&
+      !thunderstoreCommunity &&
+      modioGameId == null &&
+      steamWorkshopAppId == null
+    ) {
       return;
     }
     onSubmit({
       nexusDomain,
       thunderstoreCommunity,
       modioGameId,
+      steamWorkshopAppId,
       projectName: engine === "unreal" ? project.trim() || null : null,
     });
   }
@@ -231,6 +250,23 @@ export function CatalogMatchDialog({
           />
           {suggestion?.modio_name ? (
             <span className="field-hint">Matched: {suggestion.modio_name}</span>
+          ) : null}
+        </label>
+        <label>
+          Steam Workshop App ID (optional)
+          <input
+            value={steamAppId}
+            onChange={(e) => setSteamAppId(e.target.value)}
+            placeholder="e.g. 294100"
+            inputMode="numeric"
+            disabled={busy}
+          />
+          {suggestion?.steam_workshop_app_id ? (
+            <span className="field-hint">
+              Matched:{" "}
+              {suggestion.steam_workshop_name ||
+                `App ${suggestion.steam_workshop_app_id}`}
+            </span>
           ) : null}
         </label>
         {engine === "unreal" ? (

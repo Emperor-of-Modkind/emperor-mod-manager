@@ -261,20 +261,22 @@ function clickCard(title: string) {
   card.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 }
 
-function clickButton(label: string) {
-  const button = [...document.querySelectorAll("button")].find(
-    (el) => el.textContent?.trim() === label,
-  );
-  if (!button) throw new Error(`missing button ${label}`);
-  button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-}
-
 function openVersionField() {
   const button = document.querySelector('button[aria-label="Filters"]');
   if (!button) throw new Error("missing filters button");
   if (button.getAttribute("aria-expanded") !== "true") {
     button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   }
+}
+
+function clickSidebarHome(label: string) {
+  const btn = document.querySelector<HTMLButtonElement>(
+    `button[aria-label="${label} home"]`,
+  );
+  if (!btn) {
+    throw new Error(`Sidebar home button not found for "${label}"`);
+  }
+  btn.click();
 }
 
 function versionInput(): HTMLInputElement {
@@ -347,7 +349,7 @@ describe("stale requirements on game switch", () => {
 
     const requirementsBeforeSwitch = requirementCalls.length;
     await act(async () => {
-      clickButton("Home");
+      clickSidebarHome("Library");
     });
     await waitFor(() => hasCard("Game B"), "library home did not return");
     await act(async () => {
@@ -402,7 +404,7 @@ describe("stale requirements on game switch", () => {
 
     const callsBeforeRefresh = requirementCalls.length;
     await act(async () => {
-      clickButton("Home");
+      clickSidebarHome("Library");
     });
     await act(async () => {
       clickCard("Game A");
@@ -447,7 +449,7 @@ describe("stale requirements on game switch", () => {
     const staleVersion = latestVersion("a");
 
     await act(async () => {
-      clickButton("Home");
+      clickSidebarHome("Library");
     });
     await waitFor(() => hasCard("Game B"), "library home did not return");
     await act(async () => {

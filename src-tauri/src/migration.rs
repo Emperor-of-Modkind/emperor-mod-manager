@@ -248,6 +248,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),

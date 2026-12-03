@@ -631,6 +631,8 @@ describe("FriendsPage", () => {
         id: "collection:nexus:stardewvalley",
         nexus_domain: "stardewvalley",
         modio_game_id: null,
+        steam_workshop_app_id: null,
+        raftmodding_enabled: false,
         icon_path: null,
       },
     ]);

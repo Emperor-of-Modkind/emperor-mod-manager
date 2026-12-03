@@ -103,6 +103,7 @@ export const MediaCard = memo(function MediaCard(props: {
   installed?: boolean;
   actions?: ReactNode;
   coverActions?: ReactNode;
+  coverTopRight?: ReactNode;
   coverLabel?: string | null;
   hoverLabel?: string | null;
   unsupported?: boolean;
@@ -128,6 +129,7 @@ export const MediaCard = memo(function MediaCard(props: {
     installed,
     actions,
     coverActions,
+    coverTopRight,
     coverLabel,
     hoverLabel,
     unsupported,
@@ -354,6 +356,15 @@ export const MediaCard = memo(function MediaCard(props: {
           ) : null}
           {hoverLabel ? (
             <span className="media-cover-label media-cover-hover">{hoverLabel}</span>
+          ) : null}
+          {coverTopRight ? (
+            <div
+              className="media-cover-top-right"
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
+              {coverTopRight}
+            </div>
           ) : null}
           {coverActions ? (
             <div

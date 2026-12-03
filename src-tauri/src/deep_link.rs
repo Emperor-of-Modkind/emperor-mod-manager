@@ -30,6 +30,13 @@ pub enum EmperorOpenMod {
         game_id: u32,
         mod_id: u32,
     },
+    Steam {
+        app_id: u32,
+        published_file_id: u64,
+    },
+    Raftmodding {
+        mod_id: String,
+    },
 }
 
 #[cfg(test)]
@@ -48,6 +55,15 @@ impl EmperorOpenMod {
             }
             Self::Modio { game_id, mod_id } => {
                 format!("emperor://mod/modio/{game_id}/{mod_id}")
+            }
+            Self::Steam {
+                app_id,
+                published_file_id,
+            } => {
+                format!("emperor://mod/steam/{app_id}/{published_file_id}")
+            }
+            Self::Raftmodding { mod_id } => {
+                format!("emperor://mod/raftmodding/{mod_id}")
             }
         }
     }
@@ -132,6 +148,30 @@ pub fn parse_emperor_mod_url(raw: &str) -> Option<EmperorOpenMod> {
                 return None;
             }
             Some(EmperorOpenMod::Modio { game_id, mod_id })
+        }
+        "steam" => {
+            if segments.len() != 3 {
+                return None;
+            }
+            let app_id: u32 = segments[1].parse().ok()?;
+            let published_file_id: u64 = segments[2].parse().ok()?;
+            if app_id == 0 || published_file_id == 0 {
+                return None;
+            }
+            Some(EmperorOpenMod::Steam {
+                app_id,
+                published_file_id,
+            })
+        }
+        "raftmodding" => {
+            if segments.len() != 2 {
+                return None;
+            }
+            let mod_id = segments[1].trim().to_string();
+            if mod_id.is_empty() {
+                return None;
+            }
+            Some(EmperorOpenMod::Raftmodding { mod_id })
         }
         _ => None,
     }

@@ -88,6 +88,7 @@ describe("CatalogMatchDialog", () => {
         nexusDomain: "palworldtest",
         thunderstoreCommunity: "palworld",
         modioGameId: null,
+        steamWorkshopAppId: null,
         projectName: "Pal",
       },
     ]);

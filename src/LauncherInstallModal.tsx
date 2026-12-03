@@ -1,5 +1,19 @@
 import { useEffect, useState } from "react";
+import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import {
+  faArrowUpRightFromSquare,
+  faEye,
+  faEyeSlash,
+  faLayerGroup,
+  faStar,
+} from "@fortawesome/free-solid-svg-icons";
 import { api } from "./api";
+import {
+  FEATURE_LABELS,
+  formatBytesCompact,
+  formatLastPlayed,
+  formatPlaytime,
+} from "./launcherLibraryFilters";
 import { Modal } from "./Modal";
 import type {
   InstallMethod,
@@ -9,36 +23,36 @@ import type {
   LibraryGame,
 } from "./types";
 
-function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || bytes <= 0) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let idx = 0;
-  while (value >= 1024 && idx < units.length - 1) {
-    value /= 1024;
-    idx += 1;
-  }
-  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[idx]}`;
-}
+const formatBytes = formatBytesCompact;
 
 export type LauncherInstallModalProps = {
   game: LibraryGame;
   coverSrc: string | null;
   progress: LauncherInstallProgress | null;
+  savedCollectionCount?: number;
   onClose: () => void;
   onRescan: () => void;
   onInstallStarted: (result: LauncherInstallResult) => void;
   onCancelInstall: (jobId: string) => void;
+  onToggleFavorite?: (game: LibraryGame, next: boolean) => void;
+  onToggleHidden?: (game: LibraryGame, next: boolean) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenCollections?: () => void;
 };
 
 export function LauncherInstallModal({
   game,
   coverSrc,
   progress,
+  savedCollectionCount = 0,
   onClose,
   onRescan,
   onInstallStarted,
   onCancelInstall,
+  onToggleFavorite,
+  onToggleHidden,
+  onOpenExternalUrl,
+  onOpenCollections,
 }: LauncherInstallModalProps) {
   const [options, setOptions] = useState<LauncherInstallOptions | null>(null);
   const [loading, setLoading] = useState(true);
@@ -216,7 +230,7 @@ export function LauncherInstallModal({
           <div className="install-modal-poster install-modal-poster-placeholder" />
         )}
         <div className="install-modal-meta">
-          <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+          <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
             <span className="pill">{game.launcher}</span>
             {game.supported ? (
               <span className="pill ok">Supported by Emperor</span>
@@ -224,12 +238,152 @@ export function LauncherInstallModal({
               <span className="pill">No built-in plugin (UE/Unity detectable after install)</span>
             )}
             {game.install_size_bytes ? (
-              <span className="pill">{formatBytes(game.install_size_bytes)}</span>
+              <span className="pill" title="Estimated install size">
+                ~{formatBytes(game.install_size_bytes)}
+              </span>
             ) : null}
+            {game.review_percentage != null && (
+              <span className="pill">{game.review_percentage}% Positive</span>
+            )}
+            {game.steam_deck === "verified" && (
+              <span className="pill ok">Deck Verified</span>
+            )}
+            {game.steam_deck === "playable" && (
+              <span className="pill">Deck Playable</span>
+            )}
           </div>
+
+          {(game.developer ||
+            game.release_year ||
+            (game.playtime_minutes != null && game.playtime_minutes > 0) ||
+            game.last_played) && (
+            <div className="install-modal-facts note">
+              {game.developer && <span>{game.developer}</span>}
+              {game.release_year && <span>{game.release_year}</span>}
+              <span>Playtime: {formatPlaytime(game.playtime_minutes)}</span>
+              {game.last_played ? (
+                <span>Last played: {formatLastPlayed(game.last_played)}</span>
+              ) : null}
+            </div>
+          )}
+
+          {game.description && (
+            <p className="note install-modal-description">{game.description}</p>
+          )}
+
+          {((game.genres && game.genres.length > 0) ||
+            (game.features && game.features.length > 0)) && (
+            <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+              {(game.genres ?? []).map((genre) => (
+                <span key={genre} className="pill muted">
+                  {genre}
+                </span>
+              ))}
+              {(game.features ?? []).slice(0, 6).map((feat) => (
+                <span key={feat} className="pill muted">
+                  {FEATURE_LABELS[feat] ?? feat}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="install-modal-quick-actions">
+            {onToggleFavorite && (
+              <button
+                type="button"
+                className={game.is_favorite ? "library-chip active" : "library-chip"}
+                aria-pressed={Boolean(game.is_favorite)}
+                onClick={() => onToggleFavorite(game, !game.is_favorite)}
+              >
+                <FontAwesomeIcon icon={faStar} />{" "}
+                {game.is_favorite ? "Favorited" : "Favorite"}
+              </button>
+            )}
+            {onToggleHidden && (
+              <button
+                type="button"
+                className={game.is_hidden ? "library-chip active" : "library-chip"}
+                aria-pressed={Boolean(game.is_hidden)}
+                onClick={() => onToggleHidden(game, !game.is_hidden)}
+              >
+                <FontAwesomeIcon icon={game.is_hidden ? faEye : faEyeSlash} />{" "}
+                {game.is_hidden ? "Unhide" : "Hide"}
+              </button>
+            )}
+            {onOpenExternalUrl && game.nexus_domain && (
+              <button
+                type="button"
+                className="library-chip"
+                onClick={() =>
+                  onOpenExternalUrl(`https://www.nexusmods.com/${game.nexus_domain}`)
+                }
+              >
+                Nexus Mods <FontAwesomeIcon icon={faArrowUpRightFromSquare} />
+              </button>
+            )}
+            {onOpenExternalUrl && game.store_url && (
+              <button
+                type="button"
+                className="library-chip"
+                onClick={() => onOpenExternalUrl(game.store_url!)}
+              >
+                Store page <FontAwesomeIcon icon={faArrowUpRightFromSquare} />
+              </button>
+            )}
+            {onOpenExternalUrl && game.source === "steam" && (
+              <>
+                <button
+                  type="button"
+                  className="library-chip"
+                  onClick={() =>
+                    onOpenExternalUrl(`https://www.protondb.com/app/${game.external_id}`)
+                  }
+                >
+                  ProtonDB <FontAwesomeIcon icon={faArrowUpRightFromSquare} />
+                </button>
+                <button
+                  type="button"
+                  className="library-chip"
+                  onClick={() =>
+                    onOpenExternalUrl(`https://steamdb.info/app/${game.external_id}/`)
+                  }
+                >
+                  SteamDB <FontAwesomeIcon icon={faArrowUpRightFromSquare} />
+                </button>
+              </>
+            )}
+          </div>
+
           {options?.handoff_note && <p className="note">{options.handoff_note}</p>}
         </div>
       </div>
+
+      {savedCollectionCount > 0 && (
+        <div className="status-card install-modal-collections-callout">
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <span>
+              <FontAwesomeIcon icon={faLayerGroup} /> You have{" "}
+              <strong>
+                {savedCollectionCount} saved mod{" "}
+                {savedCollectionCount === 1 ? "collection" : "collections"}
+              </strong>{" "}
+              ready for this game.
+            </span>
+            {onOpenCollections && (
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => {
+                  onOpenCollections();
+                  onClose();
+                }}
+              >
+                View collections
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {loading && <p className="note">Loading installation options…</p>}
       {error && <p className="error-text">{error}</p>}
@@ -280,14 +434,26 @@ export function LauncherInstallModal({
             <div className="install-option-group">
               <h4>Detected Steam Library Folders</h4>
               <ul className="steam-library-folders">
-                {options.steam_libraries.map((lib) => (
-                  <li key={lib.path}>
-                    <code>{lib.path}</code>
-                    <span className="note">
-                      {lib.free_bytes != null ? `${formatBytes(lib.free_bytes)} free` : ""}
-                    </span>
-                  </li>
-                ))}
+                {options.steam_libraries.map((lib) => {
+                  const fits =
+                    game.install_size_bytes != null &&
+                    game.install_size_bytes > 0 &&
+                    lib.free_bytes != null
+                      ? lib.free_bytes >= game.install_size_bytes
+                      : null;
+                  return (
+                    <li key={lib.path}>
+                      <code>{lib.path}</code>
+                      <span className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+                        <span className="note">
+                          {lib.free_bytes != null ? `${formatBytes(lib.free_bytes)} free` : ""}
+                        </span>
+                        {fits === true && <span className="pill ok">Fits</span>}
+                        {fits === false && <span className="pill warn">Low space</span>}
+                      </span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}

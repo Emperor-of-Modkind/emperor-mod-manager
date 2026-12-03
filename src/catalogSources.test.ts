@@ -3,6 +3,7 @@ import {
   catalogFilterMismatchMessage,
   clampCatalogSourceFilter,
   configuredCatalogLabels,
+  configuredCatalogMarks,
   sourceFilterAllowed,
 } from "./catalogSources";
 
@@ -82,5 +83,39 @@ describe("catalogFilterMismatchMessage", () => {
     expect(catalogFilterMismatchMessage("all", {})).toContain(
       "No catalog sources configured",
     );
+  });
+});
+
+describe("configuredCatalogMarks", () => {
+  it("returns marks for every configured catalog source in order", () => {
+    expect(
+      configuredCatalogMarks({
+        nexus_domain: "raft",
+        thunderstore_community: "raft",
+        modio_game_id: 42,
+        steam_workshop_app_id: 648800,
+        raftmodding_enabled: true,
+      }),
+    ).toEqual([
+      { source: "nexus", label: "Nexus: raft" },
+      { source: "thunderstore", label: "Thunderstore: raft" },
+      { source: "modio", label: "mod.io: 42" },
+      { source: "steam", label: "Steam Workshop: 648800" },
+      { source: "raftmodding", label: "RaftModding" },
+    ]);
+  });
+
+  it("ignores empty, zero, false, and missing sources", () => {
+    expect(
+      configuredCatalogMarks({
+        nexus_domain: "",
+        thunderstore_community: "",
+        modio_game_id: 0,
+        steam_workshop_app_id: 0,
+        raftmodding_enabled: false,
+      }),
+    ).toEqual([]);
+    expect(configuredCatalogMarks(null)).toEqual([]);
+    expect(configuredCatalogMarks(undefined)).toEqual([]);
   });
 });

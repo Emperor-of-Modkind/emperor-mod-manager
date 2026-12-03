@@ -1,6 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import "@fontsource-variable/dm-sans/wght.css";
+import "./montserrat.css";
 import "./App.css";
 import { AppRoot } from "./AppRoot";
 

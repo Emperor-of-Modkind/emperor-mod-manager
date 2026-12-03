@@ -771,4 +771,43 @@ describe("MobileApp", () => {
     expect(container.textContent).toContain("Save Changes");
     expect(container.textContent).toContain("Auto-save changes to this collection");
   });
+
+  it("shows configured catalog icons on managed game cards in the Library home grid", async () => {
+    mockConnState = {
+      paired: true,
+      desktop_name: "Gaming-PC",
+      desktop_peer_id: "peer-abc",
+      mode: "lan_direct",
+      last_synced_at: "2026-11-23T22:00:00Z",
+      last_error: null,
+      allow_remote_launch: true,
+    };
+    mockSnapshot = makePairedSnapshot();
+    mockSnapshot.managed_games = [
+      {
+        ...mockSnapshot.managed_games[0],
+        nexus_domain: "skyrimspecialedition",
+        thunderstore_community: "skyrim",
+        steam_workshop_app_id: 489830,
+      },
+    ];
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(<MobileApp appInfo={APP_INFO} />);
+    });
+    await flush();
+
+    const marks = Array.from(
+      container.querySelectorAll<HTMLElement>(".mobile-library-grid .media-cover-tags .source-mark"),
+    );
+    expect(marks.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Nexus: skyrimspecialedition",
+      "Thunderstore: skyrim",
+      "Steam Workshop: 489830",
+    ]);
+  });
 });

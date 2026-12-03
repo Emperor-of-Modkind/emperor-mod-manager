@@ -1317,7 +1317,157 @@ macro_rules! bepinex_title_plugin {
             }
 
             fn has_plugin_tools(&self) -> bool {
-                is_bepinex_auto_plugin($id) && !$id.eq_ignore_ascii_case("schedule1")
+                is_bepinex_auto_plugin($id)
+            }
+
+            fn plugin_tools_status(
+                &self,
+                paths: &crate::config::Paths,
+                game_id: &str,
+                install_path: &Path,
+            ) -> Vec<super::PluginToolStatus> {
+                if $id.eq_ignore_ascii_case("schedule1") {
+                    return super::melonloader_tools::tools_status(paths, game_id, install_path);
+                }
+                if let Some(build) = self.bepinex_loader(install_path) {
+                    return super::bepinex_install::tools_status(paths, game_id, install_path, build);
+                }
+                Vec::new()
+            }
+
+            fn check_plugin_tool_updates<'a>(
+                &'a self,
+                paths: &'a crate::config::Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<super::PluginToolStatus>>> + Send + 'a>,
+            > {
+                if $id.eq_ignore_ascii_case("schedule1") {
+                    return Box::pin(super::melonloader_tools::check_tool_updates(
+                        paths,
+                        game_id,
+                        install_path,
+                    ));
+                }
+                let build = self.bepinex_loader(install_path);
+                Box::pin(async move {
+                    if let Some(build) = build {
+                        return super::bepinex_install::check_tool_updates(
+                            paths,
+                            game_id,
+                            install_path,
+                            build,
+                        )
+                        .await;
+                    }
+                    Ok(Vec::new())
+                })
+            }
+
+            fn install_plugin_tool<'a>(
+                &'a self,
+                paths: &'a crate::config::Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<super::PluginToolActionResult>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                if $id.eq_ignore_ascii_case("schedule1") {
+                    return Box::pin(super::melonloader_tools::install_tool(
+                        paths,
+                        game_id,
+                        install_path,
+                        $domain,
+                        tool_id,
+                    ));
+                }
+                let build = self.bepinex_loader(install_path);
+                let id = tool_id.to_string();
+                Box::pin(async move {
+                    if let Some(build) = build {
+                        return super::bepinex_install::install_tool(
+                            paths,
+                            game_id,
+                            install_path,
+                            build,
+                            &id,
+                        )
+                        .await;
+                    }
+                    Err(anyhow::anyhow!("unknown plugin tool: {id}"))
+                })
+            }
+
+            fn uninstall_plugin_tool<'a>(
+                &'a self,
+                paths: &'a crate::config::Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<super::PluginToolActionResult>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                if $id.eq_ignore_ascii_case("schedule1") {
+                    let id = tool_id.to_string();
+                    return Box::pin(async move {
+                        super::melonloader_tools::uninstall_tool(paths, game_id, install_path, &id)
+                    });
+                }
+                let build = self.bepinex_loader(install_path);
+                let id = tool_id.to_string();
+                Box::pin(async move {
+                    if let Some(build) = build {
+                        return super::bepinex_install::uninstall_tool(
+                            paths,
+                            game_id,
+                            install_path,
+                            build,
+                            &id,
+                        );
+                    }
+                    Err(anyhow::anyhow!("unknown plugin tool: {id}"))
+                })
+            }
+
+            fn recommended_plugin_tools(
+                &self,
+                _paths: &crate::config::Paths,
+                install_path: &Path,
+                content_roots: &[&Path],
+            ) -> Vec<super::PluginToolRecommendation> {
+                if $id.eq_ignore_ascii_case("schedule1") {
+                    return super::melonloader_tools::recommended_tools(install_path, content_roots);
+                }
+                if let Some(build) = self.bepinex_loader(install_path) {
+                    return super::bepinex_install::recommended_tools(
+                        install_path,
+                        content_roots,
+                        build,
+                        |root| self.allows_empty_deploy(root),
+                    );
+                }
+                Vec::new()
+            }
+
+            fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+                if $id.eq_ignore_ascii_case("schedule1") {
+                    return super::melonloader_tools::detect_staged_tool(content_root);
+                }
+                if self.has_plugin_tools() && looks_like_bepinex_pack(content_root) {
+                    Some(super::bepinex_install::TOOL_BEPINEX)
+                } else {
+                    None
+                }
             }
 
             fn after_deploy(
@@ -1544,6 +1694,14 @@ impl GamePlugin for ChefRpgPlugin {
         true
     }
 
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        if looks_like_bepinex_pack(content_root) {
+            Some(super::bepinex_install::TOOL_BEPINEX)
+        } else {
+            None
+        }
+    }
+
     fn deploy_staged_extra(
         &self,
         install_path: &Path,
@@ -1640,6 +1798,14 @@ impl GamePlugin for BepInExPlugin {
 
     fn has_plugin_tools(&self) -> bool {
         true
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        if looks_like_bepinex_pack(content_root) {
+            Some(super::bepinex_install::TOOL_BEPINEX)
+        } else {
+            None
+        }
     }
 
     fn after_deploy(

@@ -76,6 +76,12 @@ impl RemoteBackend for TauriDesktopBackend {
             .ok()
             .and_then(|k| k.as_ref().map(|s| !s.trim().is_empty()))
             .unwrap_or(false);
+        let steam_connected = state
+            .steam_api_key
+            .lock()
+            .ok()
+            .and_then(|k| k.as_ref().map(|s| !s.trim().is_empty()))
+            .unwrap_or(false);
         let nexus_user = state
             .user
             .lock()
@@ -87,6 +93,7 @@ impl RemoteBackend for TauriDesktopBackend {
             nexus_connected,
             nexus_user,
             modio_connected,
+            steam_connected,
             p2p_display_name: friends_state
                 .as_ref()
                 .map(|f| f.display_name.clone())
@@ -210,9 +217,11 @@ impl RemoteBackend for TauriDesktopBackend {
         let state = self.app.state::<AppState>();
         let nexus_api_key = state.api_key.lock().ok().and_then(|g| g.clone());
         let modio_api_key = state.modio_api_key.lock().ok().and_then(|g| g.clone());
+        let steam_api_key = state.steam_api_key.lock().ok().and_then(|g| g.clone());
         RemoteAccountSecrets {
             nexus_api_key,
             modio_api_key,
+            steam_api_key,
         }
     }
 
@@ -755,6 +764,65 @@ impl RemoteBackend for TauriDesktopBackend {
                         let _ = app.emit("remote-state-changed", ());
                         Ok(Some(serde_json::to_value(res)?))
                     }
+                    RemoteDownloadRequest::SteamMod {
+                        game_id,
+                        app_id,
+                        published_file_id,
+                        name,
+                    } => {
+                        let res = crate::commands::download_steam_workshop_mod(
+                            app.clone(),
+                            state,
+                            game_id,
+                            app_id,
+                            published_file_id,
+                            name.unwrap_or_else(|| format!("Workshop #{published_file_id}")),
+                            Some(true),
+                        )
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                        let _ = app.emit("remote-state-changed", ());
+                        Ok(Some(serde_json::to_value(res)?))
+                    }
+                    RemoteDownloadRequest::SteamCollection {
+                        game_id,
+                        app_id,
+                        collection_id,
+                        name,
+                    } => {
+                        let res = crate::commands::download_steam_workshop_collection(
+                            app.clone(),
+                            state,
+                            game_id,
+                            app_id,
+                            collection_id,
+                            name,
+                        )
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                        let _ = app.emit("remote-state-changed", ());
+                        Ok(Some(serde_json::to_value(res)?))
+                    }
+                    RemoteDownloadRequest::RaftmoddingMod {
+                        game_id,
+                        mod_slug,
+                        version_id,
+                        name,
+                    } => {
+                        let res = crate::commands::download_raftmodding_mod(
+                            app.clone(),
+                            state,
+                            game_id,
+                            mod_slug,
+                            version_id,
+                            name,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                        let _ = app.emit("remote-state-changed", ());
+                        Ok(Some(serde_json::to_value(res)?))
+                    }
                     RemoteDownloadRequest::NexusCollection {
                         game_id,
                         slug,
@@ -1011,6 +1079,15 @@ async fn dispatch_catalog_rpc(
             let game_id = u32_param("game_id").ok_or_else(|| anyhow!("missing game_id"))?;
             let mod_id = u64_param("mod_id").ok_or_else(|| anyhow!("missing mod_id"))?;
             let res = crate::commands::modio_files(state, game_id, mod_id)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "get_raftmodding_mod" => {
+            let slug = str_param("slug")
+                .or_else(|| str_param("mod_slug"))
+                .ok_or_else(|| anyhow!("missing slug"))?;
+            let res = crate::commands::get_raftmodding_mod(state, slug)
                 .await
                 .map_err(|e| anyhow!(e))?;
             Ok(serde_json::to_value(res)?)

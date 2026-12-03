@@ -20,6 +20,7 @@ mod civilization;
 mod controlresonant;
 pub(crate) mod creation_engine;
 mod cyberpunk2077;
+mod cyberpunk_tools;
 mod darktide_tools;
 mod daysgone;
 mod decima;
@@ -44,6 +45,7 @@ mod ksp;
 mod log_sources;
 pub mod loot;
 mod melonloader;
+mod melonloader_tools;
 mod monsterhunterworld;
 mod mountandblade;
 mod mysummercar;
@@ -51,9 +53,13 @@ mod nomanssky;
 mod paradox;
 mod projectzomboid;
 mod projectzomboid_pz3d;
+mod raft;
 mod rage_engine;
 mod re_engine;
+mod reframework_tools;
 mod rimworld;
+pub mod rml_tools;
+mod script_extender_tools;
 mod scstrucksim;
 mod sevendaystodie;
 mod sims2;
@@ -67,7 +73,9 @@ mod stardewvalley;
 mod starsector;
 mod theforest;
 mod totalwar;
+mod ue4ss_tools;
 mod umm;
+mod umm_tools;
 mod unity_bepinex;
 mod unreal_engine;
 mod user_data;
@@ -129,6 +137,7 @@ pub use paradox::{
     Victoria3Plugin,
 };
 pub use projectzomboid::ProjectZomboidPlugin;
+pub use raft::RaftPlugin;
 pub use rage_engine::{GrandTheftAuto5Plugin, RedDeadRedemption2Plugin};
 pub use re_engine::{
     DevilMayCry5Plugin, DragonsDogma2Plugin, MonsterHunterRisePlugin, MonsterHunterWildsPlugin,
@@ -446,11 +455,11 @@ pub trait GamePlugin: Send + Sync {
     fn plugin_tools_status(
         &self,
         paths: &Paths,
-        _game_id: &str,
+        game_id: &str,
         install_path: &Path,
     ) -> Vec<PluginToolStatus> {
         if let Some(build) = self.bepinex_loader(install_path) {
-            return bepinex_install::tools_status(paths, install_path, build);
+            return bepinex_install::tools_status(paths, game_id, install_path, build);
         }
         Vec::new()
     }
@@ -459,13 +468,14 @@ pub trait GamePlugin: Send + Sync {
     fn check_plugin_tool_updates<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
         let build = self.bepinex_loader(install_path);
         Box::pin(async move {
             if let Some(build) = build {
-                return bepinex_install::check_tool_updates(paths, install_path, build).await;
+                return bepinex_install::check_tool_updates(paths, game_id, install_path, build)
+                    .await;
             }
             Ok(Vec::new())
         })
@@ -475,7 +485,7 @@ pub trait GamePlugin: Send + Sync {
     fn install_plugin_tool<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
         tool_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
@@ -483,7 +493,8 @@ pub trait GamePlugin: Send + Sync {
         let id = tool_id.to_string();
         Box::pin(async move {
             if let Some(build) = build {
-                return bepinex_install::install_tool(paths, install_path, build, &id).await;
+                return bepinex_install::install_tool(paths, game_id, install_path, build, &id)
+                    .await;
             }
             Err(anyhow::anyhow!("unknown plugin tool: {id}"))
         })
@@ -525,7 +536,7 @@ pub trait GamePlugin: Send + Sync {
     fn uninstall_plugin_tool<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
         tool_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
@@ -533,7 +544,7 @@ pub trait GamePlugin: Send + Sync {
         let id = tool_id.to_string();
         Box::pin(async move {
             if let Some(build) = build {
-                return bepinex_install::uninstall_tool(paths, install_path, build, &id);
+                return bepinex_install::uninstall_tool(paths, game_id, install_path, build, &id);
             }
             Err(anyhow::anyhow!("unknown plugin tool: {id}"))
         })
@@ -554,15 +565,64 @@ pub trait GamePlugin: Send + Sync {
         Vec::new()
     }
 
-    /// Adopt any pre-existing unmanaged plugin tool installs into Emperor's staging
-    /// directory so they appear as normal staged mods. Returns true if anything changed.
+    /// If `content_root` is a staged archive for one of this plugin's managed tools,
+    /// return its `tool_id` so it is grouped under Tools and detected as installed.
+    fn detect_staged_plugin_tool(&self, _content_root: &Path) -> Option<&'static str> {
+        None
+    }
+
+    /// Adopt any pre-existing unmanaged plugin tool installs or staged tool archives
+    /// into Emperor's Tools section. Returns true if anything changed.
     fn adopt_legacy_plugin_tools(
         &self,
-        _paths: &Paths,
-        _game_id: &str,
-        _install_path: &Path,
+        paths: &Paths,
+        game_id: &str,
+        install_path: &Path,
     ) -> Result<bool> {
-        Ok(false)
+        if game_id.is_empty() || !self.has_plugin_tools() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if let Ok(order) = crate::mods::load_loadorder(paths, game_id) {
+            for staged in order.mods {
+                if staged.plugin_tool_id.is_some() || staged.staging_path.trim().is_empty() {
+                    continue;
+                }
+                let staging = Path::new(&staged.staging_path);
+                if !staging.is_dir() {
+                    continue;
+                }
+                let root = normalize_staging_root_with(staging, |name| {
+                    self.preserves_staging_root(name)
+                })
+                .unwrap_or_else(|_| staging.to_path_buf());
+                if let Some(tool_id) = self.detect_staged_plugin_tool(&root) {
+                    if crate::mods::tag_staged_mod_as_plugin_tool(
+                        paths,
+                        game_id,
+                        &staged.id,
+                        tool_id,
+                    )? {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let domain = self.info().nexus_domain;
+        for tool in self.plugin_tools_status(paths, game_id, install_path) {
+            if crate::mods::sync_installed_plugin_tool_tracker(
+                paths,
+                game_id,
+                &tool.id,
+                &tool.name,
+                domain,
+                tool.installed_version.clone(),
+                tool.installed,
+            )? {
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 }
 
@@ -756,6 +816,7 @@ pub fn all_plugins() -> Vec<&'static dyn GamePlugin> {
         &DwarfFortressPlugin,
         &DarkestDungeonPlugin,
         &VintageStoryPlugin,
+        &RaftPlugin,
         // Valve (more specific titles first)
         &HalfLife2DeathmatchPlugin,
         &HalfLife2Plugin,
@@ -789,6 +850,11 @@ pub fn all_plugins() -> Vec<&'static dyn GamePlugin> {
 
 pub fn plugin_by_id(id: &str) -> Option<&'static dyn GamePlugin> {
     all_plugins().into_iter().find(|p| p.info().id == id)
+}
+
+/// Whether RaftModding (`raftmodding.com`) is a default catalog source for `plugin_id`.
+pub fn raftmodding_enabled_for_plugin(plugin_id: &str) -> bool {
+    plugin_id.eq_ignore_ascii_case("raft")
 }
 
 /// Serializes tests that deploy Helldivers 2 mods, which share a process-global
@@ -921,6 +987,13 @@ fn looks_like_staging_dir_name(name: &str) -> bool {
 /// Strip a single top-level archive folder if the archive contained one root dir,
 /// unless that folder is a meaningful game-root name for the plugin.
 pub fn normalize_staging_root(staging_dir: &Path, plugin: &dyn GamePlugin) -> Result<PathBuf> {
+    normalize_staging_root_with(staging_dir, |name| plugin.preserves_staging_root(name))
+}
+
+pub(crate) fn normalize_staging_root_with(
+    staging_dir: &Path,
+    preserves: impl Fn(&str) -> bool,
+) -> Result<PathBuf> {
     let mut entries: Vec<_> = std::fs::read_dir(staging_dir)
         .with_context(|| format!("read staging {}", staging_dir.display()))?
         .filter_map(|e| e.ok())
@@ -935,7 +1008,7 @@ pub fn normalize_staging_root(staging_dir: &Path, plugin: &dyn GamePlugin) -> Re
         if only.file_type()?.is_dir() {
             let name = only.file_name();
             let name = name.to_string_lossy();
-            let preserve = plugin.preserves_staging_root(&name);
+            let preserve = preserves(&name);
             if !preserve {
                 return Ok(only.path());
             }

@@ -8,7 +8,9 @@ import type {
   IgnoredRequirement,
   MissingRequirements,
   NexusRequirementDownload,
+  RaftmoddingRequirementDownload,
   StagedMod,
+  SteamRequirementDownload,
 } from "./types";
 
 type Props = {
@@ -20,6 +22,8 @@ type Props = {
   busy: boolean;
   onClose: () => void;
   onAddSelected: (rows: NexusRequirementDownload[]) => void;
+  onAddSelectedSteam?: (rows: SteamRequirementDownload[]) => void;
+  onAddSelectedRaftmodding?: (rows: RaftmoddingRequirementDownload[]) => void;
   onEnable: (stagedIds: string[]) => void;
   onDisable: (stagedIds: string[]) => void;
   onIgnore?: (row: IgnoredRequirement) => void;
@@ -118,10 +122,30 @@ export function requirementKey(row: NexusRequirementDownload): string {
   return `${row.domain}:${row.mod_id}:${row.file_id}`;
 }
 
+export function steamRequirementKey(row: SteamRequirementDownload): string {
+  return `steam:${row.app_id}:${row.published_file_id}`;
+}
+
+export function raftmoddingRequirementKey(row: RaftmoddingRequirementDownload): string {
+  return `raftmodding:${row.mod_slug.toLowerCase()}`;
+}
+
 export function nexusIgnoreKey(
   row: Pick<NexusRequirementDownload, "domain" | "mod_id">,
 ): string {
   return `nexus:${row.domain}:${row.mod_id}`;
+}
+
+export function steamIgnoreKey(
+  row: Pick<SteamRequirementDownload, "app_id" | "published_file_id">,
+): string {
+  return `steam:${row.app_id}:${row.published_file_id}`;
+}
+
+export function raftmoddingIgnoreKey(
+  row: Pick<RaftmoddingRequirementDownload, "mod_slug">,
+): string {
+  return `raftmodding:${row.mod_slug.toLowerCase()}`;
 }
 
 export function externalIgnoreKey(
@@ -157,6 +181,10 @@ export function withoutIgnoredRequirements(
   return {
     ...requirements,
     nexus: requirements.nexus.filter((row) => !keys.has(nexusIgnoreKey(row))),
+    steam: (requirements.steam ?? []).filter((row) => !keys.has(steamIgnoreKey(row))),
+    raftmodding: (requirements.raftmodding ?? []).filter(
+      (row) => !keys.has(raftmoddingIgnoreKey(row)),
+    ),
     external: requirements.external.filter((row) => !keys.has(externalIgnoreKey(row))),
     dlc: requirements.dlc.filter((row) => !keys.has(dlcIgnoreKey(row))),
   };
@@ -186,6 +214,8 @@ export function requirementsNeedAttention(
   if (!requirements) return false;
   return (
     requirements.nexus.length +
+      (requirements.steam?.length ?? 0) +
+      (requirements.raftmodding?.length ?? 0) +
       requirements.external.length +
       requirements.dlc.length >
       0 || Boolean(requirements.error)
@@ -228,8 +258,12 @@ export function MissingRequirementsStrip(props: {
   const { requirements, onReview } = props;
   const disabled = props.disabled ?? [];
   const versions = props.versions ?? [];
+  const steamRows = requirements.steam ?? [];
+  const rmRows = requirements.raftmodding ?? [];
   const titles = [
     ...requirements.nexus.map((row) => row.name),
+    ...steamRows.map((row) => row.name),
+    ...rmRows.map((row) => row.name),
     ...requirements.external.map((row) => row.name),
     ...requirements.dlc.map((row) => row.name),
     ...disabled.map((row) => row.name),
@@ -238,7 +272,11 @@ export function MissingRequirementsStrip(props: {
   const preview = titles.slice(0, 4);
   const extra = titles.length - preview.length;
   const missingCount =
-    requirements.nexus.length + requirements.external.length + requirements.dlc.length;
+    requirements.nexus.length +
+    steamRows.length +
+    rmRows.length +
+    requirements.external.length +
+    requirements.dlc.length;
   const summary = [
     missingCount > 0 ? requirementCount(missingCount, "missing") : null,
     disabled.length > 0 ? requirementCount(disabled.length, "disabled") : null,
@@ -323,6 +361,8 @@ export function RequirementsDialog({
   busy,
   onClose,
   onAddSelected,
+  onAddSelectedSteam,
+  onAddSelectedRaftmodding,
   onEnable,
   onDisable,
   onIgnore,
@@ -332,6 +372,8 @@ export function RequirementsDialog({
     () => withoutIgnoredRequirements(requirements, ignored),
     [requirements, ignored],
   );
+  const visibleSteam = visibleRequirements.steam ?? [];
+  const visibleRaftmodding = visibleRequirements.raftmodding ?? [];
   const visibleDisabled = useMemo(
     () => withoutIgnoredDisabled(disabled, ignored),
     [disabled, ignored],
@@ -341,11 +383,16 @@ export function RequirementsDialog({
     [versions, ignored],
   );
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const nexusKeys = useMemo(
-    () => visibleRequirements.nexus.map(requirementKey),
-    [visibleRequirements.nexus],
+  const allDownloadKeys = useMemo(
+    () => [
+      ...visibleRequirements.nexus.map(requirementKey),
+      ...visibleSteam.map(steamRequirementKey),
+      ...visibleRaftmodding.map(raftmoddingRequirementKey),
+    ],
+    [visibleRequirements.nexus, visibleSteam, visibleRaftmodding],
   );
-  const allSelected = nexusKeys.length > 0 && nexusKeys.every((key) => selected.has(key));
+  const allSelected =
+    allDownloadKeys.length > 0 && allDownloadKeys.every((key) => selected.has(key));
 
   function toggle(key: string) {
     setSelected((prev) => {
@@ -357,12 +404,14 @@ export function RequirementsDialog({
   }
 
   function toggleAll() {
-    setSelected(allSelected ? new Set() : new Set(nexusKeys));
+    setSelected(allSelected ? new Set() : new Set(allDownloadKeys));
   }
 
   const canIgnore = Boolean(onIgnore || onIgnoreMany);
   const hasMissingRequirements =
     visibleRequirements.nexus.length +
+      visibleSteam.length +
+      visibleRaftmodding.length +
       visibleRequirements.external.length +
       visibleRequirements.dlc.length >
     0;
@@ -370,6 +419,8 @@ export function RequirementsDialog({
   function ignoreAllRequirements() {
     const candidates = [
       ...visibleRequirements.nexus.map((row) => ignoreEntry(nexusIgnoreKey(row), row.name)),
+      ...visibleSteam.map((row) => ignoreEntry(steamIgnoreKey(row), row.name)),
+      ...visibleRaftmodding.map((row) => ignoreEntry(raftmoddingIgnoreKey(row), row.name)),
       ...visibleRequirements.external.map((row) => ignoreEntry(externalIgnoreKey(row), row.name)),
       ...visibleRequirements.dlc.map((row) => ignoreEntry(dlcIgnoreKey(row), row.name)),
     ].filter((entry): entry is IgnoredRequirement => entry !== null);
@@ -388,29 +439,54 @@ export function RequirementsDialog({
     setSelected(new Set());
   }
 
-  const chosen = visibleRequirements.nexus.filter((row) =>
+  const chosenNexus = visibleRequirements.nexus.filter((row) =>
     selected.has(requirementKey(row)),
   );
+  const chosenSteam = visibleSteam.filter((row) =>
+    selected.has(steamRequirementKey(row)),
+  );
+  const chosenRaftmodding = visibleRaftmodding.filter((row) =>
+    selected.has(raftmoddingRequirementKey(row)),
+  );
+  const chosenCount = chosenNexus.length + chosenSteam.length + chosenRaftmodding.length;
+  const totalDownloadable =
+    visibleRequirements.nexus.length + visibleSteam.length + visibleRaftmodding.length;
   const dependentIds = useMemo(
     () => uniqueIds(visibleDisabled.flatMap((row) => row.requiredByIds)),
     [visibleDisabled],
   );
 
+  function submitSelected() {
+    if (chosenNexus.length > 0) {
+      onAddSelected(chosenNexus);
+    }
+    if (chosenSteam.length > 0 && onAddSelectedSteam) {
+      onAddSelectedSteam(chosenSteam);
+    }
+    if (chosenRaftmodding.length > 0 && onAddSelectedRaftmodding) {
+      onAddSelectedRaftmodding(chosenRaftmodding);
+    }
+  }
+
   return (
     <Modal
       title="Missing requirements"
       subtitle={
-        isPremium
-          ? "Choose which Nexus requirements to download."
-          : "Choose which Nexus requirements to add to Download Assist."
+        visibleRequirements.nexus.length === 0 && visibleRaftmodding.length > 0 && visibleSteam.length === 0
+          ? "Choose which RaftModding requirements to download."
+          : visibleRequirements.nexus.length === 0 && visibleSteam.length > 0 && visibleRaftmodding.length === 0
+            ? "Choose which Steam Workshop requirements to download."
+            : isPremium || visibleRequirements.nexus.length === 0
+              ? "Choose which requirements to download."
+              : "Choose which Nexus requirements to add to Download Assist."
       }
       onClose={onClose}
       footer={
         <>
           <span className="note">
-            {visibleRequirements.nexus.length === 0
-              ? "No Nexus mods to download."
-              : `${chosen.length} selected`}
+            {totalDownloadable === 0
+              ? "No mods to download."
+              : `${chosenCount} selected`}
           </span>
           <div className="modal-foot-actions">
             <button type="button" onClick={onClose}>
@@ -418,25 +494,27 @@ export function RequirementsDialog({
             </button>
             <button
               type="button"
-              disabled={busy || chosen.length === 0}
-              onClick={() => onAddSelected(chosen)}
+              disabled={busy || chosenCount === 0}
+              onClick={submitSelected}
             >
-              {isPremium ? "Download selected" : "Add selected to Download Assist"}
+              {chosenNexus.length > 0 && !isPremium
+                ? "Add selected to Download Assist"
+                : "Download selected"}
             </button>
           </div>
         </>
       }
     >
       {requirements.error && <p className="note">{requirements.error}</p>}
-      {(visibleRequirements.nexus.length > 0 || (canIgnore && hasMissingRequirements)) && (
+      {(totalDownloadable > 0 || (canIgnore && hasMissingRequirements)) && (
         <div className="requirements-select-all">
-          {visibleRequirements.nexus.length > 0 && (
+          {totalDownloadable > 0 && (
             <label className="check">
               <input
                 type="checkbox"
                 checked={allSelected}
                 onChange={toggleAll}
-                aria-label="Select all Nexus requirements"
+                aria-label="Select all requirements"
               />
               Select all
             </label>
@@ -498,6 +576,106 @@ export function RequirementsDialog({
               );
             })}
         </ul>
+      )}
+      {visibleSteam.length > 0 && (
+        <>
+          {visibleRequirements.nexus.length > 0 && <h3>Steam Workshop</h3>}
+          <ul className="list requirements-list">
+            {visibleSteam.map((row) => {
+              const key = steamRequirementKey(row);
+              const by = requiredBy(row.required_by_names);
+              return (
+                <li key={key}>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(key)}
+                      onChange={() => toggle(key)}
+                      aria-label={`Download ${row.name}`}
+                    />
+                  </label>
+                  <div>
+                    <strong>{row.name}</strong>
+                    <small>
+                      Steam Workshop
+                      {by ? ` · ${by}` : ""}
+                    </small>
+                  </div>
+                  <IgnoreButton
+                    entry={ignoreEntry(steamIgnoreKey(row), row.name)}
+                    busy={busy}
+                    onIgnore={onIgnore}
+                  />
+                  <DisableButton
+                    ids={row.required_by}
+                    busy={busy}
+                    onDisable={onDisable}
+                  />
+                  {row.url && (
+                    <button
+                      type="button"
+                      className="linkish"
+                      onClick={() => openExternal(row.url)}
+                    >
+                      Steam
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+      {visibleRaftmodding.length > 0 && (
+        <>
+          {(visibleRequirements.nexus.length > 0 || visibleSteam.length > 0) && (
+            <h3>RaftModding</h3>
+          )}
+          <ul className="list requirements-list">
+            {visibleRaftmodding.map((row) => {
+              const key = raftmoddingRequirementKey(row);
+              const by = requiredBy(row.required_by_names);
+              return (
+                <li key={key}>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(key)}
+                      onChange={() => toggle(key)}
+                      aria-label={`Download ${row.name}`}
+                    />
+                  </label>
+                  <div>
+                    <strong>{row.name}</strong>
+                    <small>
+                      RaftModding
+                      {by ? ` · ${by}` : ""}
+                    </small>
+                  </div>
+                  <IgnoreButton
+                    entry={ignoreEntry(raftmoddingIgnoreKey(row), row.name)}
+                    busy={busy}
+                    onIgnore={onIgnore}
+                  />
+                  <DisableButton
+                    ids={row.required_by}
+                    busy={busy}
+                    onDisable={onDisable}
+                  />
+                  {row.url && (
+                    <button
+                      type="button"
+                      className="linkish"
+                      onClick={() => openExternal(row.url)}
+                    >
+                      RaftModding
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
       )}
       {visibleRequirements.external.length > 0 && (
         <>
@@ -656,6 +834,7 @@ export function RequirementsDialog({
         </details>
       )}
       {visibleRequirements.nexus.length +
+        visibleSteam.length +
         visibleRequirements.external.length +
         visibleRequirements.dlc.length +
         visibleDisabled.length +

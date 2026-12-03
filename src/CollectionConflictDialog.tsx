@@ -22,6 +22,12 @@ function sourceLabel(source: ModSource): string {
       return "Thunderstore";
     case "modio":
       return "mod.io";
+    case "steam":
+      return "Steam Workshop";
+    case "raftmodding":
+      return "RaftModding";
+    default:
+      return String(source);
   }
 }
 

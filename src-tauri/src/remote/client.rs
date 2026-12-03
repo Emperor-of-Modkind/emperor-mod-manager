@@ -131,6 +131,10 @@ impl RemoteClientService {
         secret_store::load_encrypted_secret(&self.paths.mobile_modio_key_file())
     }
 
+    pub fn load_synced_steam_api_key(&self) -> Result<Option<String>> {
+        secret_store::load_encrypted_secret(&self.paths.mobile_steam_key_file())
+    }
+
     /// Pair with a desktop on the local network using the 6-digit code shown in the desktop modal.
     pub async fn pair_with_desktop(
         &self,
@@ -509,6 +513,7 @@ impl RemoteClientService {
         let _ = fs::remove_file(self.paths.remote_cache_file());
         let _ = fs::remove_file(self.paths.mobile_nexus_key_file());
         let _ = fs::remove_file(self.paths.mobile_modio_key_file());
+        let _ = fs::remove_file(self.paths.mobile_steam_key_file());
         self.update_conn_state(|s| {
             *s = MobileConnectionState::default();
         });
@@ -529,6 +534,13 @@ impl RemoteClientService {
             }
         } else {
             let _ = fs::remove_file(self.paths.mobile_modio_key_file());
+        }
+        if let Some(key) = secrets.steam_api_key.as_deref() {
+            if !key.trim().is_empty() {
+                secret_store::store_encrypted_secret(&self.paths.mobile_steam_key_file(), key)?;
+            }
+        } else {
+            let _ = fs::remove_file(self.paths.mobile_steam_key_file());
         }
         Ok(())
     }
@@ -630,6 +642,7 @@ mod tests {
             RemoteAccountSecrets {
                 nexus_api_key: Some("nexus-secret-test-key".into()),
                 modio_api_key: Some("modio-secret-test-key".into()),
+                steam_api_key: Some("steam-secret-test-key".into()),
             }
         }
 

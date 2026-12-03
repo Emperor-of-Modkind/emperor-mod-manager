@@ -414,14 +414,28 @@ fn build_me3_status(paths: &Paths, latest_version: Option<&str>) -> PluginToolSt
 }
 
 fn build_legacy_status(
+    paths: &Paths,
+    game_id: &str,
     plugin_id: &str,
     install_path: &Path,
     latest_version: Option<&str>,
 ) -> PluginToolStatus {
     let game_root = resolve_game_root(install_path);
-    let installed = fromsoftware::legacy_modengine_present(install_path);
+    let on_disk = fromsoftware::legacy_modengine_present(install_path);
+    let staged =
+        crate::mods::find_staged_file_backed_plugin_tool(paths, game_id, TOOL_LEGACY_MODENGINE);
+    let installed = on_disk || staged.is_some();
     let state = load_legacy_state(&game_root);
-    let installed_version = if installed { state.version.clone() } else { None };
+    let installed_version = if on_disk {
+        state
+            .version
+            .clone()
+            .or_else(|| staged.as_ref().and_then(|m| m.version.clone()))
+    } else if let Some(m) = staged.as_ref() {
+        m.version.clone()
+    } else {
+        None
+    };
     let mut notes = Vec::new();
     if cfg!(target_os = "linux") {
         notes.push(
@@ -435,6 +449,13 @@ fn build_legacy_status(
                 .into(),
         );
     }
+    let status_detail = if on_disk {
+        Some(format!("dinput8.dll found in {}.", game_root.display()))
+    } else if staged.is_some() {
+        Some("Staged in Emperor (deploy mods to apply to the game folder).".into())
+    } else {
+        None
+    };
     PluginToolStatus {
         id: TOOL_LEGACY_MODENGINE.into(),
         name: "Mod Engine (dinput8.dll)".into(),
@@ -444,21 +465,41 @@ fn build_legacy_status(
         installed_version,
         latest_version: latest_version.map(str::to_string),
         update_available: false,
-        status_detail: if installed {
-            Some(format!("dinput8.dll found in {}.", game_root.display()))
-        } else {
-            None
-        },
+        status_detail,
         notes,
         can_uninstall: installed,
     }
 }
 
-pub fn tools_status(paths: &Paths, plugin_id: &str, install_path: &Path) -> Vec<PluginToolStatus> {
+pub fn detect_staged_tool(plugin_id: &str, content_root: &Path) -> Option<&'static str> {
+    if matches!(plugin_id, "darksouls" | "darksoulsremastered" | "darksouls2") {
+        let has_dinput = content_root.join("dinput8.dll").is_file()
+            || content_root.join("Game").join("dinput8.dll").is_file();
+        let has_ini = content_root.join("modengine.ini").is_file()
+            || content_root.join("Game").join("modengine.ini").is_file();
+        if has_dinput && has_ini {
+            return Some(TOOL_LEGACY_MODENGINE);
+        }
+    }
+    None
+}
+
+pub fn tools_status(
+    paths: &Paths,
+    game_id: &str,
+    plugin_id: &str,
+    install_path: &Path,
+) -> Vec<PluginToolStatus> {
     if me3_game_name(plugin_id).is_some() {
         vec![build_me3_status(paths, None)]
     } else if matches!(plugin_id, "darksouls" | "darksoulsremastered" | "darksouls2") {
-        vec![build_legacy_status(plugin_id, install_path, None)]
+        vec![build_legacy_status(
+            paths,
+            game_id,
+            plugin_id,
+            install_path,
+            None,
+        )]
     } else {
         Vec::new()
     }
@@ -466,6 +507,7 @@ pub fn tools_status(paths: &Paths, plugin_id: &str, install_path: &Path) -> Vec<
 
 pub async fn check_tool_updates(
     paths: &Paths,
+    game_id: &str,
     plugin_id: &str,
     install_path: &Path,
 ) -> Result<Vec<PluginToolStatus>> {
@@ -475,7 +517,13 @@ pub async fn check_tool_updates(
             .ok_or_else(|| anyhow!("no me3 releases found"))?;
         Ok(vec![build_me3_status(paths, Some(&release.tag_name))])
     } else if matches!(plugin_id, "darksouls" | "darksoulsremastered" | "darksouls2") {
-        Ok(vec![build_legacy_status(plugin_id, install_path, None)])
+        Ok(vec![build_legacy_status(
+            paths,
+            game_id,
+            plugin_id,
+            install_path,
+            None,
+        )])
     } else {
         Ok(Vec::new())
     }
@@ -510,6 +558,15 @@ pub async fn install_tool_ctx(
         )?;
         let game_root = resolve_game_root(ctx.install_path);
         write_modern_launch_helpers(ctx.paths, plugin_id, &game_root)?;
+        let _ = crate::mods::sync_installed_plugin_tool_tracker(
+            ctx.paths,
+            ctx.game_id,
+            TOOL_ME3,
+            "Mod Engine 3 (me3)",
+            plugin_id,
+            Some(release.tag_name.clone()),
+            true,
+        );
         let tool = build_me3_status(ctx.paths, Some(&release.tag_name));
         return Ok(PluginToolInstallOutcome::Done(PluginToolActionResult {
             tool,
@@ -542,7 +599,16 @@ pub async fn install_tool_ctx(
                         .into(),
                 );
             }
-            let tool = build_legacy_status(plugin_id, ctx.install_path, None);
+            let _ = crate::mods::sync_installed_plugin_tool_tracker(
+                ctx.paths,
+                ctx.game_id,
+                TOOL_LEGACY_MODENGINE,
+                "Mod Engine (dinput8.dll)",
+                plugin_id,
+                Some("Vestiges-DS2".into()),
+                true,
+            );
+            let tool = build_legacy_status(ctx.paths, ctx.game_id, plugin_id, ctx.install_path, None);
             return Ok(PluginToolInstallOutcome::Done(PluginToolActionResult {
                 tool,
                 message: format!(
@@ -600,7 +666,16 @@ pub async fn install_tool_ctx(
                         .into(),
                 );
             }
-            let tool = build_legacy_status(plugin_id, ctx.install_path, None);
+            let _ = crate::mods::sync_installed_plugin_tool_tracker(
+                ctx.paths,
+                ctx.game_id,
+                TOOL_LEGACY_MODENGINE,
+                "Mod Engine (dinput8.dll)",
+                plugin_id,
+                Some("Vestiges-DS2".into()),
+                true,
+            );
+            let tool = build_legacy_status(ctx.paths, ctx.game_id, plugin_id, ctx.install_path, None);
             return Ok(PluginToolInstallOutcome::Done(PluginToolActionResult {
                 tool,
                 message: format!(
@@ -642,7 +717,7 @@ pub fn install_tool_from_archive(
                 .into(),
         );
     }
-    let tool = build_legacy_status(plugin_id, install_path, None);
+    let tool = build_legacy_status(paths, "", plugin_id, install_path, None);
     Ok(PluginToolActionResult {
         tool,
         message: format!(
@@ -661,6 +736,7 @@ pub fn tool_assist_ready(plugin_id: &str, install_path: &Path, tool_id: &str) ->
 
 pub fn uninstall_tool(
     paths: &Paths,
+    game_id: &str,
     plugin_id: &str,
     install_path: &Path,
     tool_id: &str,
@@ -678,6 +754,7 @@ pub fn uninstall_tool(
                 let _ = std::fs::remove_file(&p);
             }
         }
+        let _ = crate::mods::remove_plugin_tool_mod(paths, game_id, TOOL_ME3);
         let tool = build_me3_status(paths, None);
         return Ok(PluginToolActionResult {
             tool,
@@ -695,7 +772,8 @@ pub fn uninstall_tool(
                 let _ = std::fs::remove_file(&p);
             }
         }
-        let tool = build_legacy_status(plugin_id, install_path, None);
+        let _ = crate::mods::remove_plugin_tool_mod(paths, game_id, TOOL_LEGACY_MODENGINE);
+        let tool = build_legacy_status(paths, game_id, plugin_id, install_path, None);
         return Ok(PluginToolActionResult {
             tool,
             message: format!("Uninstalled Mod Engine from {}.", game_root.display()),
@@ -951,5 +1029,54 @@ mod tests {
         assert!(bat.contains("--windows-binaries-dir"));
         assert!(bat.contains("launch --game eldenring --profile"));
         assert!(!game.join("launch_emperor_me2.bat").exists());
+    }
+
+    #[test]
+    fn adopts_installed_me3_into_tools_accordion_and_deploy_skips_tracker() {
+        use crate::games::{EldenRingPlugin, GamePlugin};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let game_id = "game-er-me3";
+        crate::config::ensure_game_dirs(&paths, game_id).unwrap();
+        let install = tmp.path().join("EldenRing");
+        std::fs::create_dir_all(install.join("Game")).unwrap();
+
+        let bin_dir = paths.me3_install_dir().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("me3"), b"x").unwrap();
+        save_me3_state(
+            &paths,
+            &Me3State {
+                version: Some("v0.9.1".into()),
+            },
+        )
+        .unwrap();
+
+        let changed = EldenRingPlugin
+            .adopt_legacy_plugin_tools(&paths, game_id, &install)
+            .unwrap();
+        assert!(changed);
+
+        let order = crate::mods::load_loadorder(&paths, game_id).unwrap();
+        assert_eq!(order.mods.len(), 1);
+        assert_eq!(order.mods[0].plugin_tool_id.as_deref(), Some(TOOL_ME3));
+        assert!(order.mods[0].staging_path.is_empty());
+        assert_eq!(order.mods[0].version.as_deref(), Some("v0.9.1"));
+
+        // Deploying with only the tracker row must not emit a "Missing staging" warning.
+        let report = crate::mods::deploy(&paths, game_id, "eldenring", &install, None).unwrap();
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Missing staging")),
+            "unexpected warnings: {:?}",
+            report.warnings
+        );
     }
 }

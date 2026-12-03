@@ -78,24 +78,30 @@ pub fn strip_emperor_block(opts: &str) -> String {
 
 pub fn steam_userdata_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     if let Ok(home) = std::env::var("HOME") {
-        let steam = PathBuf::from(&home).join(".steam/steam/userdata");
-        if steam.is_dir() {
-            if let Ok(entries) = fs::read_dir(&steam) {
-                for entry in entries.flatten() {
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        dirs.push(entry.path());
-                    }
-                }
+        let home_path = PathBuf::from(&home);
+        let candidates = [
+            home_path.join(".local/share/Steam/userdata"),
+            home_path.join(".steam/steam/userdata"),
+            home_path.join(".steam/debian-installation/userdata"),
+            home_path.join(".steam/root/userdata"),
+            home_path.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/userdata"),
+            home_path.join(".var/app/com.valvesoftware.Steam/.steam/steam/userdata"),
+        ];
+        for root in candidates {
+            if !root.is_dir() {
+                continue;
             }
-        }
-        let flatpak =
-            PathBuf::from(&home).join(".var/app/com.valvesoftware.Steam/.steam/steam/userdata");
-        if flatpak.is_dir() {
-            if let Ok(entries) = fs::read_dir(&flatpak) {
+            if let Ok(entries) = fs::read_dir(&root) {
                 for entry in entries.flatten() {
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        dirs.push(entry.path());
+                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen.insert(key) {
+                        dirs.push(path);
                     }
                 }
             }
@@ -130,14 +136,42 @@ fn read_launch_from_vdf(path: &Path, app_id: &str) -> Result<Option<String>> {
     Ok(extract_launch_options_for_app(&content, app_id))
 }
 
+/// Find the byte range `(open_brace_idx, close_brace_idx)` of a named VDF block inside `slice`.
+fn find_vdf_section_range(slice: &str, key: &str) -> Option<(usize, usize)> {
+    let pat = format!(r#"(?is)("{}")\s*(\{{)"#, regex::escape(key));
+    let re = Regex::new(&pat).ok()?;
+    let caps = re.captures(slice)?;
+    let open_brace = caps.get(2)?.start();
+    let close_brace = find_matching_brace(slice, open_brace)?;
+    Some((open_brace, close_brace))
+}
+
+/// Locate the `"Software" -> "Valve" -> "Steam" -> "apps"` block in `localconfig.vdf`,
+/// returning `(content_start, close_brace)` byte offsets into `content`.
+fn find_steam_apps_section(content: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    let mut end = content.len();
+    for key in ["Software", "Valve", "Steam", "apps"] {
+        let (open_rel, close_rel) = find_vdf_section_range(&content[offset..end], key)?;
+        let abs_open = offset + open_rel;
+        let abs_close = offset + close_rel;
+        offset = abs_open + 1;
+        end = abs_close;
+    }
+    Some((offset, end))
+}
+
 /// Escape-aware LaunchOptions parser for a Steam app block.
 pub fn extract_launch_options_for_app(content: &str, app_id: &str) -> Option<String> {
+    let (scope_start, scope_end) =
+        find_steam_apps_section(content).unwrap_or((0, content.len()));
+    let scope = &content[scope_start..scope_end];
     let app_pattern = format!(r#"(?s)("{}")\s*(\{{)"#, regex::escape(app_id));
     let re_app = Regex::new(&app_pattern).ok()?;
-    let caps = re_app.captures(content)?;
+    let caps = re_app.captures(scope)?;
     let open_brace = caps.get(2)?.end();
-    let block_end = find_matching_brace(content, open_brace - 1)?;
-    let block = &content[caps.get(0)?.start()..=block_end];
+    let block_end = find_matching_brace(scope, open_brace - 1)?;
+    let block = &scope[caps.get(0)?.start()..=block_end];
     extract_launch_options_value(block)
 }
 
@@ -240,26 +274,50 @@ fn write_launch_to_vdf(path: &Path, app_id: &str, launch_options: &str) -> Resul
     Ok(true)
 }
 
-/// Replace or insert LaunchOptions for `app_id`. Returns None when the app block is missing.
+/// Replace or insert LaunchOptions for `app_id`.
+/// Scopes edits to `"Software" -> "Valve" -> "Steam" -> "apps"` when present,
+/// inserting a new app block inside `"apps"` if the app has never had options saved.
 pub fn replace_launch_options_in_vdf(
     content: &str,
     app_id: &str,
     launch_options: &str,
 ) -> Option<String> {
+    let apps_section = find_steam_apps_section(content);
+    let (scope_start, scope_end) = apps_section.unwrap_or((0, content.len()));
+    let scope = &content[scope_start..scope_end];
     let app_pattern = format!(r#"(?s)("{}")\s*(\{{)"#, regex::escape(app_id));
     let re_app = Regex::new(&app_pattern).ok()?;
-    let caps = re_app.captures(content)?;
-    let block_start = caps.get(0)?.start();
-    let open_brace = caps.get(2)?.end();
-    let block_end = find_matching_brace(content, open_brace - 1)?;
-    let mut block = content[block_start..=block_end].to_string();
-    block = set_launch_options_in_block(&block, launch_options);
+    if let Some(caps) = re_app.captures(scope) {
+        let block_start = scope_start + caps.get(0)?.start();
+        let open_brace = scope_start + caps.get(2)?.end();
+        let block_end = find_matching_brace(content, open_brace - 1)?;
+        let mut block = content[block_start..=block_end].to_string();
+        block = set_launch_options_in_block(&block, launch_options);
 
-    let mut out = String::new();
-    out.push_str(&content[..block_start]);
-    out.push_str(&block);
-    out.push_str(&content[block_end + 1..]);
-    Some(out)
+        let mut out = String::new();
+        out.push_str(&content[..block_start]);
+        out.push_str(&block);
+        out.push_str(&content[block_end + 1..]);
+        return Some(out);
+    }
+
+    // App block didn't exist yet inside `"apps"` — insert one if we have non-empty options.
+    if let Some((_, apps_close)) = apps_section {
+        if launch_options.trim().is_empty() {
+            return Some(content.to_string());
+        }
+        let escaped = escape_vdf_string(launch_options);
+        let insert = format!(
+            "\n\t\t\t\t\t\"{app_id}\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"{escaped}\"\n\t\t\t\t\t}}\n"
+        );
+        let mut out = String::new();
+        out.push_str(&content[..apps_close]);
+        out.push_str(&insert);
+        out.push_str(&content[apps_close..]);
+        return Some(out);
+    }
+
+    None
 }
 
 fn set_launch_options_in_block(block: &str, launch_options: &str) -> String {
@@ -545,5 +603,56 @@ mod tests {
             loaded.original_options.as_deref(),
             Some("PROTON_ENABLE_WAYLAND=1 %command%")
         );
+    }
+
+    #[test]
+    fn scopes_launch_options_to_software_valve_steam_apps_and_inserts_missing() {
+        let vdf = r#"
+"UserLocalConfigStore"
+{
+	"Cloud"
+	{
+		"648800"
+		{
+			"enabled"		"1"
+		}
+	}
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"apps"
+				{
+					"413150"
+					{
+						"LastPlayed"		"12345"
+					}
+				}
+			}
+		}
+	}
+}
+"#;
+        // Must NOT match the Cloud/648800 block.
+        assert_eq!(extract_launch_options_for_app(vdf, "648800"), None);
+
+        // Inserting options for 648800 must add a new block inside Software/Valve/Steam/apps,
+        // leaving Cloud/648800 untouched.
+        let updated = replace_launch_options_in_vdf(
+            vdf,
+            "648800",
+            r#"WINEDLLOVERRIDES="winhttp=n,b" %command%"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_launch_options_for_app(&updated, "648800").as_deref(),
+            Some(r#"WINEDLLOVERRIDES="winhttp=n,b" %command%"#)
+        );
+        let cloud_pos = updated.find("\"Cloud\"").unwrap();
+        let apps_pos = updated.find("\"apps\"").unwrap();
+        let launch_pos = updated.find("\"LaunchOptions\"").unwrap();
+        assert!(launch_pos > apps_pos && apps_pos > cloud_pos);
     }
 }

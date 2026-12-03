@@ -78,6 +78,8 @@ export type ManagedGame = {
   project_name?: string | null;
   thunderstore_community?: string | null;
   modio_game_id?: number | null;
+  steam_workshop_app_id?: number | null;
+  raftmodding_enabled?: boolean;
   tool_overrides?: GameToolOverrides | null;
   /** User-set game version. Empty means use the detected executable version. */
   game_version?: string | null;
@@ -217,6 +219,13 @@ export type GameToolsResponse = {
   plugin_tools?: PluginToolStatus[];
 };
 
+export type GamePluginToolsGroup = {
+  game_id: string;
+  game_title: string;
+  plugin_id: string;
+  tools: PluginToolStatus[];
+};
+
 export type GameHealthStatus = "ok" | "missing" | "relocate_candidate";
 
 export type GameHealth = {
@@ -246,6 +255,9 @@ export type CatalogSuggestion = {
   thunderstore_name: string | null;
   modio_game_id: number | null;
   modio_name: string | null;
+  steam_workshop_app_id?: number | null;
+  steam_workshop_name?: string | null;
+  raftmodding_enabled?: boolean;
   nexus_candidates?: CatalogCandidate[];
   thunderstore_candidates?: CatalogCandidate[];
   modio_candidates?: CatalogCandidate[];
@@ -255,12 +267,15 @@ export type CatalogSuggestion = {
 export type CatalogSuggestRequest = {
   id: string;
   title: string;
+  install_path?: string | null;
 };
 
 export type CatalogCoverRequest = {
   id: string;
   nexus_domain?: string | null;
   modio_game_id?: number | null;
+  steam_workshop_app_id?: number | null;
+  raftmodding_enabled?: boolean;
   icon_path?: string | null;
 };
 
@@ -280,7 +295,7 @@ export type ShareModMetadataHit = {
   endorsements?: number | null;
 };
 
-export type CatalogSource = "nexus" | "thunderstore" | "modio";
+export type CatalogSource = "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
 
 export type CatalogHit = {
   source: CatalogSource;
@@ -305,6 +320,11 @@ export type CatalogHit = {
   modio_game_id: number | null;
   modio_mod_id: number | null;
   profile_url: string | null;
+  steam_app_id?: number | null;
+  steam_published_file_id?: number | null;
+  steam_time_updated?: number | null;
+  steam_file_size?: number | null;
+  raftmodding_mod_id?: string | null;
 };
 
 export type CatalogSearchPage = {
@@ -315,6 +335,95 @@ export type CatalogSearchPage = {
   nexus_available: boolean;
   thunderstore_available: boolean;
   modio_available: boolean;
+  steam_available?: boolean;
+  raftmodding_available?: boolean;
+};
+
+export type RmModVersion = {
+  id: number;
+  modId: string;
+  version: string;
+  changelog: string;
+  downloadUrl: string;
+  downloadCount: number;
+  minRaftVersionId?: number | null;
+  maxRaftVersionId?: number | null;
+  definiteMaxRaftVersion: boolean;
+  createdAt: string;
+  updatedAt: string;
+  fileHashSha256?: string | null;
+};
+
+export type RmModDetail = {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  author: string;
+  banner_image_url: string | null;
+  icon_image_url: string | null;
+  mod_url: string;
+  downloads: number;
+  latest_version: string | null;
+  versions: RmModVersion[];
+};
+
+export type SteamWorkshopItem = {
+  published_file_id: number;
+  app_id: number;
+  title: string;
+  short_description: string | null;
+  description: string | null;
+  preview_url: string | null;
+  previews: string[];
+  creator_steam_id: string;
+  author: string | null;
+  subscriptions: number;
+  favorited: number;
+  views: number;
+  file_size: number;
+  file_url: string | null;
+  filename: string | null;
+  time_created: number;
+  time_updated: number;
+  tags: string[];
+  children: number[];
+  is_collection: boolean;
+  workshop_url: string;
+};
+
+export type SteamWorkshopCollectionDetail = {
+  collection: SteamWorkshopItem;
+  items: SteamWorkshopItem[];
+  missing_ids: number[];
+};
+
+export type SteamCmdStatus = {
+  installed: boolean;
+  path: string | null;
+  source: string | null;
+  username?: string | null;
+};
+
+export type SteamCmdLoginResult =
+  | { kind: "success"; status: SteamCmdStatus }
+  | { kind: "needs_guard_code"; message: string }
+  | { kind: "invalid_credentials"; message: string }
+  | { kind: "missing_32bit_libs"; message: string }
+  | { kind: "failed"; message: string };
+
+export type LocalWorkshopItem = {
+  app_id: number;
+  published_file_id: number;
+  content_path: string;
+  local_time_updated: number;
+  local_size_bytes: number;
+  already_staged: boolean;
+  title: string | null;
+  author: string | null;
+  preview_url: string | null;
+  summary: string | null;
+  tags: string[];
 };
 
 export type TsPackageVersion = {
@@ -451,12 +560,14 @@ export type CollectionHit = {
   updated_at: string | null;
   mod_count: number | null;
   file_size: number | null;
-  source?: "nexus" | "thunderstore";
+  source?: "nexus" | "thunderstore" | "steam";
   id?: string;
   community?: string | null;
   namespace?: string | null;
   package_name?: string | null;
   latest_version?: string | null;
+  steam_app_id?: number | null;
+  steam_collection_id?: number | null;
 };
 
 export type CollectionDetail = {
@@ -525,6 +636,7 @@ export type CollectionSearchPage = {
   has_more?: boolean;
   nexus_available?: boolean;
   thunderstore_available?: boolean;
+  steam_available?: boolean;
 };
 
 export type FriendSyncMetadata = {
@@ -537,7 +649,7 @@ export type FriendSyncMetadata = {
 
 export type InstalledCollection = {
   id: string;
-  source: "nexus" | "thunderstore" | "emperor";
+  source: "nexus" | "thunderstore" | "steam" | "emperor";
   kind: "collection" | "modpack" | "profile" | "share";
   name: string;
   slug?: string | null;
@@ -546,6 +658,8 @@ export type InstalledCollection = {
   community?: string | null;
   revision?: number | null;
   version?: string | null;
+  steam_app_id?: number | null;
+  steam_collection_id?: number | null;
   profile_code?: string | null;
   mod_ids: string[];
   installed_at: string;
@@ -570,7 +684,7 @@ export type CollectionModIssueKind =
 export type CollectionModIssue = {
   mod_id: string;
   name: string;
-  source: "nexus" | "thunderstore" | "modio";
+  source: "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
   issue: CollectionModIssueKind;
   can_retry: boolean;
   domain: string;
@@ -581,6 +695,9 @@ export type CollectionModIssue = {
   modio_game_id?: number | null;
   modio_mod_id?: number | null;
   modio_file_id?: number | null;
+  steam_app_id?: number | null;
+  steam_published_file_id?: number | null;
+  raftmodding_mod_id?: string | null;
   version?: string | null;
   file_name?: string | null;
 };
@@ -595,7 +712,7 @@ export type CollectionIntegrityReport = {
 export type RetryCollectionModTarget = {
   mod_id: string;
   name: string;
-  source: "nexus" | "thunderstore" | "modio";
+  source: "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
   domain: string;
   nexus_mod_id: number;
   nexus_file_id: number;
@@ -604,6 +721,9 @@ export type RetryCollectionModTarget = {
   modio_game_id?: number | null;
   modio_mod_id?: number | null;
   modio_file_id?: number | null;
+  steam_app_id?: number | null;
+  steam_published_file_id?: number | null;
+  raftmodding_mod_id?: string | null;
   version?: string | null;
   file_name?: string | null;
 };
@@ -625,6 +745,8 @@ export type ShareGameHint = {
   nexus_domain?: string | null;
   thunderstore_community?: string | null;
   modio_game_id?: number | null;
+  steam_workshop_app_id?: number | null;
+  raftmodding_enabled?: boolean | null;
   /** Display name of the game this share was exported from. */
   title?: string | null;
   /** Unreal project folder when the game uses the generic Unreal plugin. */
@@ -632,7 +754,7 @@ export type ShareGameHint = {
 };
 
 export type ShareModEntry = {
-  s: "nexus" | "thunderstore" | "modio";
+  s: "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
   domain?: string | null;
   mod_id?: number | null;
   file_id?: number | null;
@@ -660,6 +782,8 @@ export type SavedCollectionEntry = {
   nexus_count: number;
   thunderstore_count: number;
   modio_count: number;
+  steam_count?: number;
+  raftmodding_count?: number;
   /** emperor-share:{hash}. Filled by the list command. */
   share_id?: string | null;
 };
@@ -676,6 +800,8 @@ export type ShareDecodePreview = {
   nexus_count: number;
   thunderstore_count: number;
   modio_count: number;
+  steam_count?: number;
+  raftmodding_count?: number;
   code_len: number;
   size_warning: boolean;
 };
@@ -697,7 +823,7 @@ export type ShareAssistFile = {
   replace_staged_id?: string | null;
 };
 
-export type ModSource = "nexus" | "thunderstore" | "modio";
+export type ModSource = "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
 
 export type ConflictAction =
   | "disable_other_collections"
@@ -851,7 +977,7 @@ export type WineOverrideAdvice = {
 export type StagedMod = {
   id: string;
   name: string;
-  source?: "nexus" | "thunderstore" | "modio";
+  source?: "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
   nexus_mod_id: number;
   nexus_file_id: number;
   version: string | null;
@@ -865,6 +991,11 @@ export type StagedMod = {
   modio_game_id?: number | null;
   modio_mod_id?: number | null;
   modio_file_id?: number | null;
+  steam_app_id?: number | null;
+  steam_published_file_id?: number | null;
+  steam_time_updated?: number | null;
+  raftmodding_mod_id?: string | null;
+  raftmodding_version_id?: number | null;
   collection_ids?: string[];
   independent?: boolean;
   depends_on?: string[];
@@ -980,10 +1111,12 @@ export type FomodInstallerView = {
 export type StagedModUpdate = {
   staged_id: string;
   available_version: string | null;
-  source: "nexus" | "thunderstore" | "modio";
+  source: "nexus" | "thunderstore" | "modio" | "steam" | "raftmodding";
   nexus_file_id?: number | null;
   ts_version?: string | null;
   modio_file_id?: number | null;
+  steam_time_updated?: number | null;
+  raftmodding_version_id?: number | null;
   file_name?: string | null;
 };
 
@@ -1218,8 +1351,27 @@ export type StagedRequirementNote = {
   required_by_names: string[];
 };
 
+export type SteamRequirementDownload = {
+  app_id: number;
+  published_file_id: number;
+  name: string;
+  url: string;
+  required_by: string[];
+  required_by_names: string[];
+};
+
+export type RaftmoddingRequirementDownload = {
+  mod_slug: string;
+  name: string;
+  url: string;
+  required_by: string[];
+  required_by_names: string[];
+};
+
 export type MissingRequirements = {
   nexus: NexusRequirementDownload[];
+  steam?: SteamRequirementDownload[];
+  raftmodding?: RaftmoddingRequirementDownload[];
   external: ExternalRequirementLink[];
   dlc: DlcRequirementNote[];
   staged?: StagedRequirementNote[];
@@ -1344,6 +1496,17 @@ export type DownloadPageTarget =
       game_id: string;
       modio_game_id: number;
       modio_mod_id: number;
+    }
+  | {
+      source: "steam";
+      game_id: string;
+      app_id: number;
+      published_file_id: number;
+    }
+  | {
+      source: "raftmodding";
+      game_id: string;
+      mod_slug: string;
     };
 
 export type DownloadItem = {
@@ -1521,6 +1684,7 @@ export type RemoteAccountSummary = {
   nexus_connected: boolean;
   nexus_user: NexusUser | null;
   modio_connected: boolean;
+  steam_connected?: boolean;
   p2p_display_name: string;
   p2p_profile_picture: string | null;
   theme: ThemePreference;
@@ -1585,6 +1749,25 @@ export type RemoteDownloadRequest =
       file_id?: number | null;
     }
   | {
+      kind: "steam_mod";
+      game_id: string;
+      app_id: number;
+      published_file_id: number;
+    }
+  | {
+      kind: "steam_collection";
+      game_id: string;
+      app_id: number;
+      collection_id: number;
+    }
+  | {
+      kind: "raftmodding_mod";
+      game_id: string;
+      mod_slug: string;
+      version_id?: number | null;
+      name?: string | null;
+    }
+  | {
       kind: "nexus_collection";
       game_id: string;
       slug: string;
@@ -1646,6 +1829,19 @@ export type LibraryGame = {
   platforms: string[];
   can_cli_install: boolean;
   metadata: LibraryGameMeta;
+  playtime_minutes?: number | null;
+  last_played?: number | null;
+  release_year?: number | null;
+  genres?: string[];
+  features?: string[];
+  steam_deck?: "verified" | "playable" | "unsupported" | "unknown" | string | null;
+  review_percentage?: number | null;
+  collections?: string[];
+  is_favorite?: boolean;
+  is_hidden?: boolean;
+  developer?: string | null;
+  description?: string | null;
+  store_url?: string | null;
 };
 
 export type LibrarySection = {
@@ -1654,6 +1850,7 @@ export type LibrarySection = {
   total_owned: number;
   games: LibraryGame[];
   warning: string | null;
+  free_disk_bytes?: number | null;
 };
 
 export type SteamLibraryFolderInfo = {

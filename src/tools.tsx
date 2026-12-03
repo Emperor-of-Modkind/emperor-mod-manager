@@ -8,6 +8,7 @@ import { useNavSettledEffect } from "./perf";
 import type {
   AutoHdrVkConfig,
   AutoHdrVkGlobal,
+  GamePluginToolsGroup,
   GameToolOverrides,
   GameToolsResponse,
   LsfgVkConfig,
@@ -490,17 +491,100 @@ export function invalidateGameToolsCache(gameId?: string): void {
   }
 }
 
+function PluginToolCard({
+  tool,
+  isBusy,
+  anyBusy,
+  checkingUpdates,
+  onCheckUpdates,
+  onInstall,
+  onUninstall,
+}: {
+  tool: PluginToolStatus;
+  isBusy: boolean;
+  anyBusy: boolean;
+  checkingUpdates: boolean;
+  onCheckUpdates: () => void;
+  onInstall: () => void;
+  onUninstall: () => void;
+}) {
+  const badge = !tool.installed
+    ? { label: "Not installed", kind: "muted" }
+    : tool.update_available
+      ? { label: "Update available", kind: "warn" }
+      : { label: "Installed", kind: "ok" };
+  return (
+    <article className="panel tool-card">
+      <div className="tool-card-head">
+        <h3>{tool.name}</h3>
+        <span className={`tool-status-badge tool-status-badge-${badge.kind}`}>{badge.label}</span>
+      </div>
+      <div className="tool-card-body">
+        <p className="muted">{tool.description}</p>
+        {tool.installed_version && (
+          <p>
+            <strong>Installed:</strong> {tool.installed_version}
+          </p>
+        )}
+        {tool.latest_version && (
+          <p>
+            <strong>Latest:</strong> {tool.latest_version}
+          </p>
+        )}
+        {tool.status_detail && <p className="muted">{tool.status_detail}</p>}
+        {(tool.notes ?? []).map((note) => (
+          <p key={note} className="muted">
+            {note}
+          </p>
+        ))}
+        {tool.homepage_url && (
+          <p className="muted">
+            <a href={tool.homepage_url} target="_blank" rel="noreferrer">
+              {tool.homepage_url.replace(/^https?:\/\//, "")}
+            </a>
+          </p>
+        )}
+      </div>
+      <div className="tool-card-actions">
+        <button type="button" onClick={onCheckUpdates} disabled={anyBusy}>
+          {checkingUpdates ? "Checking…" : "Check updates"}
+        </button>
+        <button type="button" onClick={onInstall} disabled={anyBusy}>
+          {isBusy
+            ? "Working…"
+            : tool.update_available
+              ? "Update"
+              : tool.installed
+                ? "Reinstall"
+                : "Install"}
+        </button>
+        {tool.installed && tool.can_uninstall && (
+          <button type="button" className="danger" onClick={onUninstall} disabled={anyBusy}>
+            Uninstall
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
 export const ToolsWorkspace = memo(function ToolsWorkspace({
   active = true,
+  onGameModsChanged,
 }: {
   active?: boolean;
+  onGameModsChanged?: (gameId: string) => void;
 }) {
   const [uiState, setUiState] = useState<ToolsWorkspaceState>("loading");
   const [status, setStatus] = useState<ToolsStatusResponse | null>(null);
   const [lsfgConfig, setLsfgConfig] = useState<LsfgVkConfig | null>(null);
   const [hdrConfig, setHdrConfig] = useState<AutoHdrVkConfig | null>(null);
+  const [gameGroups, setGameGroups] = useState<GamePluginToolsGroup[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [checkingGameId, setCheckingGameId] = useState<string | null>(null);
+  const [pluginNotice, setPluginNotice] = useState<string | null>(null);
+  const [pluginWarnings, setPluginWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<SettingsTool | null>(null);
   const lastLoadedAtRef = useRef<number>(0);
@@ -528,17 +612,24 @@ export const ToolsWorkspace = memo(function ToolsWorkspace({
     if (isCold) setUiState("loading");
     const job = (async () => {
       try {
-        const [s, lsfg, hdr] = await Promise.all([
+        const [statusRes, lsfgRes, hdrRes, groupsRes] = await Promise.allSettled([
           api.getToolsStatus(),
           api.getLsfgVkConfig(),
           api.getAutohdrVkConfig(),
+          api.getAllGamePluginTools(),
         ]);
         if (!mountedRef.current) return;
+        const s = statusRes.status === "fulfilled" ? statusRes.value : null;
+        const groups = groupsRes.status === "fulfilled" ? groupsRes.value : [];
+        if (!s && groupsRes.status === "rejected") {
+          throw groupsRes.reason;
+        }
         lastLoadedAtRef.current = Date.now();
         setStatus(s);
-        setLsfgConfig(normalizeLsfgConfig(lsfg));
-        setHdrConfig(normalizeHdrConfig(hdr));
-        setUiState(s.platform_linux ? "ready" : "not_linux");
+        setLsfgConfig(lsfgRes.status === "fulfilled" ? normalizeLsfgConfig(lsfgRes.value) : null);
+        setHdrConfig(hdrRes.status === "fulfilled" ? normalizeHdrConfig(hdrRes.value) : null);
+        setGameGroups(groups);
+        setUiState("ready");
       } catch (e) {
         if (!mountedRef.current) return;
         setError(String(e));
@@ -595,6 +686,67 @@ export const ToolsWorkspace = memo(function ToolsWorkspace({
     }
   }
 
+  async function checkGameToolUpdates(gameId: string) {
+    setCheckingGameId(gameId);
+    setError(null);
+    setPluginNotice(null);
+    setPluginWarnings([]);
+    try {
+      const updated = await api.checkGamePluginToolUpdates(gameId);
+      setGameGroups((prev) =>
+        prev.map((g) => (g.game_id === gameId ? { ...g, tools: updated } : g)),
+      );
+      invalidateGameToolsCache(gameId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCheckingGameId(null);
+    }
+  }
+
+  async function installGamePluginTool(gameId: string, tool: PluginToolStatus) {
+    const key = `${gameId}:${tool.id}`;
+    setBusy(key);
+    setError(null);
+    setPluginNotice(null);
+    setPluginWarnings([]);
+    try {
+      const res = await api.installGamePluginTool(gameId, tool.id);
+      setPluginNotice(res.message);
+      setPluginWarnings(res.warnings ?? []);
+      invalidateGameToolsCache(gameId);
+      await refresh(true);
+      onGameModsChanged?.(gameId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function uninstallGamePluginTool(gameId: string, tool: PluginToolStatus) {
+    if (!window.confirm(`Uninstall ${tool.name}?`)) {
+      return;
+    }
+    const key = `${gameId}:${tool.id}`;
+    setBusy(key);
+    setError(null);
+    setPluginNotice(null);
+    setPluginWarnings([]);
+    try {
+      const res = await api.uninstallGamePluginTool(gameId, tool.id);
+      setPluginNotice(res.message);
+      setPluginWarnings(res.warnings ?? []);
+      invalidateGameToolsCache(gameId);
+      await refresh(true);
+      onGameModsChanged?.(gameId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   if (uiState === "loading") {
     return <ToolsWorkspaceSkeleton />;
   }
@@ -619,59 +771,91 @@ export const ToolsWorkspace = memo(function ToolsWorkspace({
     );
   }
 
-  if (uiState === "not_linux" || !status) {
-    return (
-      <section className="panel page-panel">
-        <div className="page-chrome">
-        <div className="panel-head">
-          <h1>Tools</h1>
-        </div>
-        </div>
-        <div className="page-scroll">
-        <div className="detail-body">
-          <p>Vulkan tools (lsfg-vk, AutoHDR-VK) are only available on Linux.</p>
-        </div>
-        </div>
-      </section>
-    );
-  }
+  const showLinuxVulkan = Boolean(status?.platform_linux);
 
   return (
-    <section className="tools-workspace page-panel">
+    <section className="panel page-panel tools-workspace">
       <div className="page-chrome">
       <div className="panel-head page-head">
         <h1>Tools</h1>
         <p className="muted">
-          Install and configure lsfg-vk frame generation and AutoHDR-VK for all games.
+          {showLinuxVulkan
+            ? "Manage game loaders, frameworks, and Linux Vulkan tools (lsfg-vk, AutoHDR-VK)."
+            : "Manage mod loaders and frameworks for your managed games."}
         </p>
       </div>
       </div>
       <div className="page-scroll">
       {error && <p className="error-banner">{error}</p>}
-      <div className="tools-grid">
-        <ToolInstallCard
-          label="lsfg-vk"
-          status={status.lsfg_vk}
-          repo={status.lsfg_vk_repo}
-          onInstall={() => void install("lsfg_vk")}
-          onCheckUpdates={() => void checkUpdates()}
-          onOpenSettings={() => setSettingsOpen("lsfg_vk")}
-          settingsDisabled={!lsfgConfig}
-          busy={busy === "lsfg_vk"}
-          checkingUpdates={checkingUpdates}
-        />
-        <ToolInstallCard
-          label="AutoHDR-VK"
-          status={status.autohdr_vk}
-          repo={status.autohdr_vk_repo}
-          onInstall={() => void install("autohdr_vk")}
-          onCheckUpdates={() => void checkUpdates()}
-          onOpenSettings={() => setSettingsOpen("autohdr_vk")}
-          settingsDisabled={!hdrConfig}
-          busy={busy === "autohdr_vk"}
-          checkingUpdates={checkingUpdates}
-        />
-      </div>
+      {pluginNotice && <p className="status-banner">{pluginNotice}</p>}
+      {pluginWarnings.map((warning) => (
+        <p key={warning} className="warn-banner">
+          {warning}
+        </p>
+      ))}
+      {showLinuxVulkan && status && (
+        <div className="tools-grid">
+          <ToolInstallCard
+            label="lsfg-vk"
+            status={status.lsfg_vk}
+            repo={status.lsfg_vk_repo}
+            onInstall={() => void install("lsfg_vk")}
+            onCheckUpdates={() => void checkUpdates()}
+            onOpenSettings={() => setSettingsOpen("lsfg_vk")}
+            settingsDisabled={!lsfgConfig}
+            busy={busy === "lsfg_vk"}
+            checkingUpdates={checkingUpdates}
+          />
+          <ToolInstallCard
+            label="AutoHDR-VK"
+            status={status.autohdr_vk}
+            repo={status.autohdr_vk_repo}
+            onInstall={() => void install("autohdr_vk")}
+            onCheckUpdates={() => void checkUpdates()}
+            onOpenSettings={() => setSettingsOpen("autohdr_vk")}
+            settingsDisabled={!hdrConfig}
+            busy={busy === "autohdr_vk"}
+            checkingUpdates={checkingUpdates}
+          />
+        </div>
+      )}
+      {gameGroups.length > 0 ? (
+        <div className="game-plugin-tools-sections">
+          {gameGroups.map((group) => (
+            <section key={group.game_id} className="game-plugin-tools-group">
+              <h2>{group.game_title}</h2>
+              <div className="tools-grid">
+                {group.tools.map((tool) => {
+                  const key = `${group.game_id}:${tool.id}`;
+                  const isToolBusy = busy === key;
+                  const anyGroupBusy =
+                    busy !== null || checkingGameId === group.game_id;
+                  return (
+                    <PluginToolCard
+                      key={key}
+                      tool={tool}
+                      isBusy={isToolBusy}
+                      anyBusy={anyGroupBusy}
+                      checkingUpdates={checkingGameId === group.game_id}
+                      onCheckUpdates={() => void checkGameToolUpdates(group.game_id)}
+                      onInstall={() => void installGamePluginTool(group.game_id, tool)}
+                      onUninstall={() => void uninstallGamePluginTool(group.game_id, tool)}
+                    />
+                  );
+                })}
+              </div>
+            </section>
+          ))}
+        </div>
+      ) : (
+        !showLinuxVulkan && (
+          <div className="detail-body">
+            <p className="muted">
+              No managed games with mod loaders or frameworks yet. Manage a game in Library to configure its tools here.
+            </p>
+          </div>
+        )
+      )}
       {settingsOpen === "lsfg_vk" && lsfgConfig && (
         <LsfgSettingsDialog
           initial={lsfgConfig}
@@ -863,83 +1047,18 @@ export const GameToolsPanel = memo(function GameToolsPanel({
       ))}
 
       {pluginTools.length > 0 &&
-        pluginTools.map((tool) => {
-          const badge = !tool.installed
-            ? { label: "Not installed", kind: "muted" }
-            : tool.update_available
-              ? { label: "Update available", kind: "warn" }
-              : { label: "Installed", kind: "ok" };
-          const isToolBusy = pluginToolBusy === tool.id;
-          const anyPluginBusy = pluginToolBusy !== null || checkingPluginUpdates;
-          return (
-            <article key={tool.id} className="panel tool-card">
-              <div className="tool-card-head">
-                <h3>{tool.name}</h3>
-                <span className={`tool-status-badge tool-status-badge-${badge.kind}`}>
-                  {badge.label}
-                </span>
-              </div>
-              <div className="tool-card-body">
-                <p className="muted">{tool.description}</p>
-                {tool.installed_version && (
-                  <p>
-                    <strong>Installed:</strong> {tool.installed_version}
-                  </p>
-                )}
-                {tool.latest_version && (
-                  <p>
-                    <strong>Latest:</strong> {tool.latest_version}
-                  </p>
-                )}
-                {tool.status_detail && <p className="muted">{tool.status_detail}</p>}
-                {(tool.notes ?? []).map((note) => (
-                  <p key={note} className="muted">
-                    {note}
-                  </p>
-                ))}
-                {tool.homepage_url && (
-                  <p className="muted">
-                    <a href={tool.homepage_url} target="_blank" rel="noreferrer">
-                      {tool.homepage_url.replace(/^https?:\/\//, "")}
-                    </a>
-                  </p>
-                )}
-              </div>
-              <div className="tool-card-actions">
-                <button
-                  type="button"
-                  onClick={() => void checkPluginToolUpdates()}
-                  disabled={anyPluginBusy}
-                >
-                  {checkingPluginUpdates ? "Checking…" : "Check updates"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void installPluginTool(tool)}
-                  disabled={anyPluginBusy}
-                >
-                  {isToolBusy
-                    ? "Working…"
-                    : tool.update_available
-                      ? "Update"
-                      : tool.installed
-                        ? "Reinstall"
-                        : "Install"}
-                </button>
-                {tool.installed && tool.can_uninstall && (
-                  <button
-                    type="button"
-                    className="danger"
-                    onClick={() => void uninstallPluginTool(tool)}
-                    disabled={anyPluginBusy}
-                  >
-                    Uninstall
-                  </button>
-                )}
-              </div>
-            </article>
-          );
-        })}
+        pluginTools.map((tool) => (
+          <PluginToolCard
+            key={tool.id}
+            tool={tool}
+            isBusy={pluginToolBusy === tool.id}
+            anyBusy={pluginToolBusy !== null || checkingPluginUpdates}
+            checkingUpdates={checkingPluginUpdates}
+            onCheckUpdates={() => void checkPluginToolUpdates()}
+            onInstall={() => void installPluginTool(tool)}
+            onUninstall={() => void uninstallPluginTool(tool)}
+          />
+        ))}
 
       {showLinuxTools && (
         <>

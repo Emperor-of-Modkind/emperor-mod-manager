@@ -121,20 +121,21 @@ impl GamePlugin for Warhammer40kDarktidePlugin {
     fn plugin_tools_status(
         &self,
         paths: &Paths,
-        _game_id: &str,
+        game_id: &str,
         install_path: &Path,
     ) -> Vec<PluginToolStatus> {
-        super::darktide_tools::tools_status(paths, install_path)
+        super::darktide_tools::tools_status(paths, game_id, install_path)
     }
 
     fn check_plugin_tool_updates<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
         Box::pin(super::darktide_tools::check_tool_updates(
             paths,
+            game_id,
             install_path,
         ))
     }
@@ -164,12 +165,14 @@ impl GamePlugin for Warhammer40kDarktidePlugin {
     fn uninstall_plugin_tool<'a>(
         &'a self,
         paths: &'a Paths,
-        _game_id: &'a str,
+        game_id: &'a str,
         install_path: &'a Path,
         tool_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
         let id = tool_id.to_string();
-        Box::pin(async move { super::darktide_tools::uninstall_tool(paths, install_path, &id) })
+        Box::pin(async move {
+            super::darktide_tools::uninstall_tool(paths, game_id, install_path, &id)
+        })
     }
 
     fn recommended_plugin_tools(
@@ -179,6 +182,10 @@ impl GamePlugin for Warhammer40kDarktidePlugin {
         content_roots: &[&Path],
     ) -> Vec<PluginToolRecommendation> {
         super::darktide_tools::recommended_tools(install_path, content_roots)
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        super::darktide_tools::detect_staged_tool(content_root)
     }
 }
 

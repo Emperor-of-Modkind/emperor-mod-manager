@@ -34,6 +34,8 @@ pub enum ShareModSource {
     Nexus,
     Thunderstore,
     Modio,
+    Steam,
+    Raftmodding,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -48,6 +50,10 @@ pub struct ShareGameHint {
     pub thunderstore_community: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modio_game_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_workshop_app_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raftmodding_enabled: Option<bool>,
     /// Display name of the game this share was exported from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -114,6 +120,10 @@ pub struct ShareDecodePreview {
     pub nexus_count: usize,
     pub thunderstore_count: usize,
     pub modio_count: usize,
+    #[serde(default)]
+    pub steam_count: usize,
+    #[serde(default)]
+    pub raftmodding_count: usize,
     pub code_len: usize,
     pub size_warning: bool,
 }
@@ -164,6 +174,10 @@ pub struct SavedCollectionEntry {
     pub nexus_count: usize,
     pub thunderstore_count: usize,
     pub modio_count: usize,
+    #[serde(default)]
+    pub steam_count: usize,
+    #[serde(default)]
+    pub raftmodding_count: usize,
     /// `emperor-share:{hash}`. Filled when the list is sent to the UI so each
     /// code is not hashed over its own command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,11 +272,15 @@ pub fn preview_from_manifest(manifest: &ShareManifest, code_len: usize) -> Share
     let mut nexus_count = 0usize;
     let mut thunderstore_count = 0usize;
     let mut modio_count = 0usize;
+    let mut steam_count = 0usize;
+    let mut raftmodding_count = 0usize;
     for m in &manifest.mods {
         match m.s {
             ShareModSource::Nexus => nexus_count += 1,
             ShareModSource::Thunderstore => thunderstore_count += 1,
             ShareModSource::Modio => modio_count += 1,
+            ShareModSource::Steam => steam_count += 1,
+            ShareModSource::Raftmodding => raftmodding_count += 1,
         }
     }
     ShareDecodePreview {
@@ -272,6 +290,8 @@ pub fn preview_from_manifest(manifest: &ShareManifest, code_len: usize) -> Share
         nexus_count,
         thunderstore_count,
         modio_count,
+        steam_count,
+        raftmodding_count,
         code_len,
         size_warning: code_len > SOFT_SIZE_WARN,
     }
@@ -321,6 +341,8 @@ pub fn game_hint_from_managed(game: &ManagedGame) -> ShareGameHint {
             .as_ref()
             .and_then(|s| empty_opt(s)),
         modio_game_id: game.modio_game_id.filter(|id| *id > 0),
+        steam_workshop_app_id: game.steam_workshop_app_id.filter(|id| *id > 0),
+        raftmodding_enabled: game.raftmodding_enabled.then_some(true),
         title: empty_opt(&game.title),
         project_name: game.project_name.as_ref().and_then(|s| empty_opt(s)),
     }
@@ -376,12 +398,31 @@ pub fn catalogs_overlap(hint: &ShareGameHint, game: &ManagedGame) -> Result<(), 
         }
     }
 
+    if let Some(app_id) = hint.steam_workshop_app_id.filter(|id| *id > 0) {
+        any_share_catalog = true;
+        if let Some(local) = game.steam_workshop_app_id.filter(|id| *id > 0) {
+            if local != app_id {
+                return Err(format!(
+                    "Steam Workshop App ID mismatch: share is {app_id}, game is {local}"
+                ));
+            }
+            any_match = true;
+        }
+    }
+
+    if hint.raftmodding_enabled == Some(true) {
+        any_share_catalog = true;
+        if game.raftmodding_enabled {
+            any_match = true;
+        }
+    }
+
     if !any_share_catalog {
-        return Err("Share code has no catalog identity (Nexus / Thunderstore / mod.io).".into());
+        return Err("Share code has no catalog identity (Nexus / Thunderstore / mod.io / Steam Workshop / RaftModding).".into());
     }
     if !any_match {
         return Err(
-            "This share does not match any catalog configured on the selected game (Nexus domain, Thunderstore community, or mod.io id)."
+            "This share does not match any catalog configured on the selected game (Nexus domain, Thunderstore community, mod.io id, Steam Workshop App ID, or RaftModding)."
                 .into(),
         );
     }
@@ -537,6 +578,62 @@ fn build_manifest_inner(
                 });
                 member_ids.push(m.id.clone());
             }
+            ModSource::Steam => {
+                let (Some(app_id), Some(pub_id)) = (m.steam_app_id, m.steam_published_file_id)
+                else {
+                    skipped.push(format!(
+                        "{} (incomplete Steam Workshop ids)",
+                        display_name(m)
+                    ));
+                    continue;
+                };
+                mods.push(ShareModEntry {
+                    s: ShareModSource::Steam,
+                    domain: None,
+                    mod_id: Some(pub_id),
+                    file_id: m.steam_time_updated,
+                    community: None,
+                    namespace: None,
+                    name: None,
+                    game_id: Some(app_id),
+                    display_name: Some(display_name(m)),
+                    version: m.version.clone(),
+                    fomod: include_selections.then(|| m.fomod_selection.clone()).flatten(),
+                    options: include_selections.then(|| m.option_selection.clone()).flatten(),
+                    enabled: mod_enabled,
+                });
+                member_ids.push(m.id.clone());
+            }
+            ModSource::Raftmodding => {
+                let Some(slug) = m
+                    .raftmodding_mod_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    skipped.push(format!(
+                        "{} (incomplete RaftModding slug)",
+                        display_name(m)
+                    ));
+                    continue;
+                };
+                mods.push(ShareModEntry {
+                    s: ShareModSource::Raftmodding,
+                    domain: None,
+                    mod_id: None,
+                    file_id: m.raftmodding_version_id,
+                    community: None,
+                    namespace: None,
+                    name: Some(slug.to_string()),
+                    game_id: None,
+                    display_name: Some(display_name(m)),
+                    version: m.version.clone(),
+                    fomod: include_selections.then(|| m.fomod_selection.clone()).flatten(),
+                    options: include_selections.then(|| m.option_selection.clone()).flatten(),
+                    enabled: mod_enabled,
+                });
+                member_ids.push(m.id.clone());
+            }
         }
     }
 
@@ -580,6 +677,8 @@ pub fn entry_from_code(
         nexus_count: preview.nexus_count,
         thunderstore_count: preview.thunderstore_count,
         modio_count: preview.modio_count,
+        steam_count: preview.steam_count,
+        raftmodding_count: preview.raftmodding_count,
         share_id: Some(emperor_share_id(&stored_code)),
     })
 }
@@ -820,6 +919,10 @@ pub fn mod_label(entry: &ShareModEntry) -> String {
                 entry.name.as_deref().unwrap_or("?")
             ),
             ShareModSource::Modio => format!("mod.io {}", entry.mod_id.unwrap_or(0)),
+            ShareModSource::Steam => format!("Steam Workshop {}", entry.mod_id.unwrap_or(0)),
+            ShareModSource::Raftmodding => {
+                format!("RaftModding {}", entry.name.as_deref().unwrap_or("?"))
+            }
         })
 }
 
@@ -838,6 +941,8 @@ mod tests {
                 nexus_domain: Some("skyrimspecialedition".into()),
                 thunderstore_community: Some("lethal-company".into()),
                 modio_game_id: Some(42),
+                steam_workshop_app_id: None,
+                raftmodding_enabled: None,
                 title: Some("Skyrim Special Edition".into()),
                 project_name: Some("Pal".into()),
             },
@@ -998,6 +1103,8 @@ mod tests {
             project_name: Some("Phoenix".into()),
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -1079,6 +1186,8 @@ mod tests {
             project_name: None,
             thunderstore_community: Some("lethal-company".into()),
             modio_game_id: Some(42),
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -1110,6 +1219,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -1129,6 +1240,8 @@ mod tests {
             nexus_domain: Some("skyrimspecialedition".into()),
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: None,
             title: None,
             project_name: None,
         };
@@ -1155,6 +1268,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -1216,6 +1331,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -1331,6 +1448,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),

@@ -14,8 +14,9 @@ mod steam_shortcuts;
 
 pub(crate) use catalog_art::{
     apply_cached_catalog_covers, apply_cached_catalog_covers_to_libraries, catalog_cover_url,
-    is_deferred_icon_path, modio_cache_key, nexus_cache_key, now_unix_secs, write_cached_image,
-    CacheLookup, CachedCatalogCover, CatalogCoverCache, MAX_CATALOG_COVER_BYTES,
+    is_deferred_icon_path, modio_cache_key, nexus_cache_key, now_unix_secs, raftmodding_cache_key,
+    steam_cache_key, steam_poster_urls, write_cached_image, CacheLookup, CachedCatalogCover,
+    CatalogCoverCache, MAX_CATALOG_COVER_BYTES, RAFT_STEAM_APP_ID,
 };
 
 #[cfg(target_os = "linux")]

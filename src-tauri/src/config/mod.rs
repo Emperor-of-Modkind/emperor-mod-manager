@@ -3,7 +3,7 @@
 
 pub mod secret_store;
 
-use std::{fs, path::PathBuf};
+use std::{collections::HashMap, fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -170,12 +170,29 @@ pub struct AppConfig {
     /// Whether to fetch owned Steam games remotely via Steam Web API or public profile XML.
     #[serde(default)]
     pub steam_library_sync_enabled: bool,
+    /// Optional custom path to the `steamcmd` executable for Steam Workshop downloads.
+    #[serde(default)]
+    pub steamcmd_path: Option<String>,
+    /// Saved Steam account name for authenticated SteamCMD Workshop downloads (`None` = anonymous).
+    /// Password is never stored; SteamCMD uses its own cached session token inside Emperor's isolated dir.
+    #[serde(default)]
+    pub steamcmd_username: Option<String>,
     /// Global add-on launch options combined with detected required commands for games using Emperor launch commands.
     #[serde(default)]
     pub global_launch_options: GlobalLaunchOptions,
     /// Desktop background execution, system tray, and login autostart preferences.
     #[serde(default)]
     pub background: BackgroundSettings,
+    /// Per-game Emperor favorite/hidden overrides for uninstalled Launcher Library titles (keyed by LibraryGame.id).
+    #[serde(default)]
+    pub library_game_overrides: HashMap<String, LibraryGameOverride>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LibraryGameOverride {
+    pub favorite: Option<bool>,
+    pub hidden: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -360,8 +377,11 @@ impl Default for AppConfig {
             remote_allow_relay: true,
             steam_id_override: None,
             steam_library_sync_enabled: false,
+            steamcmd_path: None,
+            steamcmd_username: None,
             global_launch_options: GlobalLaunchOptions::default(),
             background: BackgroundSettings::default(),
+            library_game_overrides: HashMap::new(),
         }
     }
 }
@@ -415,6 +435,12 @@ pub struct ManagedGame {
     /// mod.io numeric game id when this title is catalogued there.
     #[serde(default)]
     pub modio_game_id: Option<u32>,
+    /// Steam App ID for Steam Workshop browsing/downloading (auto-detected for Steam installs, editable for GOG/Epic).
+    #[serde(default)]
+    pub steam_workshop_app_id: Option<u32>,
+    /// Whether RaftModding (`raftmodding.com`) is enabled as a catalog source.
+    #[serde(default)]
+    pub raftmodding_enabled: bool,
     /// Per-game Vulkan tool overrides (lsfg-vk, AutoHDR-VK).
     #[serde(default)]
     pub tool_overrides: Option<GameToolOverrides>,
@@ -537,6 +563,12 @@ impl Paths {
     #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub fn mobile_modio_key_file(&self) -> PathBuf {
         self.config_dir.join("mobile_modio_api_key.enc")
+    }
+
+    /// Mobile-side encrypted Steam Web API key file (AES-256-GCM via secret_store).
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub fn mobile_steam_key_file(&self) -> PathBuf {
+        self.config_dir.join("mobile_steam_api_key.enc")
     }
 
     pub fn config_file(&self) -> PathBuf {

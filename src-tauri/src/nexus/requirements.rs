@@ -64,12 +64,37 @@ pub struct StagedNexusMod {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteamRequirementDownload {
+    pub app_id: u32,
+    pub published_file_id: u64,
+    pub name: String,
+    pub url: String,
+    /// Staged mod ids that need this requirement.
+    pub required_by: Vec<String>,
+    pub required_by_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaftmoddingRequirementDownload {
+    pub mod_slug: String,
+    pub name: String,
+    pub url: String,
+    /// Staged mod ids that need this requirement.
+    pub required_by: Vec<String>,
+    pub required_by_names: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MissingRequirements {
     pub nexus: Vec<NexusRequirementDownload>,
+    #[serde(default)]
+    pub steam: Vec<SteamRequirementDownload>,
+    #[serde(default)]
+    pub raftmodding: Vec<RaftmoddingRequirementDownload>,
     pub external: Vec<ExternalRequirementLink>,
     pub dlc: Vec<DlcRequirementNote>,
-    /// Staged mods that match a Nexus requirement. Not offered as downloads.
+    /// Staged mods that match a Nexus, Steam, or RaftModding requirement. Not offered as downloads.
     #[serde(default)]
     pub staged: Vec<StagedRequirementNote>,
     #[serde(default)]

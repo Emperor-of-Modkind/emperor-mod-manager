@@ -5,11 +5,18 @@
 //! Starfield also writes `StarfieldCustom.ini` in My Games so loose files load.
 //! Not in v1: LOOT, BSA/BA2 extraction. FOMOD is handled game-agnostically in `mods::fomod`.
 
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 
 use anyhow::{Context, Result};
 
-use super::{normalize_relative, GamePlugin, GamePluginInfo, PluginSkip};
+use crate::config::Paths;
+
+use super::{
+    normalize_relative, ue4ss_tools, GamePlugin, GamePluginInfo, PluginSkip,
+    PluginToolActionResult, PluginToolRecommendation, PluginToolStatus,
+};
 
 const SKYRIM_SE_APP_ID: &str = "489830";
 const SKYRIM_LE_APP_ID: &str = "72850";
@@ -240,6 +247,102 @@ macro_rules! ce_title_plugin {
 
             fn plugin_skips(&self, install_path: &Path) -> Vec<PluginSkip> {
                 data_dir_plugin_skips(&install_path.join("Data"))
+            }
+
+            fn has_plugin_tools(&self) -> bool {
+                super::script_extender_tools::spec_for_plugin($title.id).is_some()
+            }
+
+            fn plugin_tools_status(
+                &self,
+                paths: &Paths,
+                game_id: &str,
+                install_path: &Path,
+            ) -> Vec<PluginToolStatus> {
+                super::script_extender_tools::tools_status(paths, game_id, $title.id, install_path)
+            }
+
+            fn check_plugin_tool_updates<'a>(
+                &'a self,
+                paths: &'a Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
+                Box::pin(super::script_extender_tools::check_tool_updates(
+                    paths,
+                    game_id,
+                    $title.id,
+                    install_path,
+                ))
+            }
+
+            fn install_plugin_tool_ctx<'a>(
+                &'a self,
+                ctx: &'a super::PluginToolInstallContext<'_>,
+                tool_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<super::PluginToolInstallOutcome>> + Send + 'a>> {
+                Box::pin(super::script_extender_tools::install_tool_ctx(
+                    ctx,
+                    $title.id,
+                    tool_id,
+                ))
+            }
+
+            fn install_plugin_tool_from_archive(
+                &self,
+                paths: &Paths,
+                install_path: &Path,
+                tool_id: &str,
+                archive: &Path,
+            ) -> Result<PluginToolActionResult> {
+                super::script_extender_tools::install_tool_from_archive(
+                    paths,
+                    $title.id,
+                    install_path,
+                    tool_id,
+                    archive,
+                )
+            }
+
+            fn tool_assist_ready(
+                &self,
+                _paths: &Paths,
+                install_path: &Path,
+                tool_id: &str,
+            ) -> bool {
+                super::script_extender_tools::tool_assist_ready($title.id, install_path, tool_id)
+            }
+
+            fn uninstall_plugin_tool<'a>(
+                &'a self,
+                paths: &'a Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+                let id = tool_id.to_string();
+                Box::pin(async move {
+                    super::script_extender_tools::uninstall_tool(
+                        paths,
+                        game_id,
+                        $title.id,
+                        install_path,
+                        &id,
+                    )
+                })
+            }
+
+            fn recommended_plugin_tools(
+                &self,
+                _paths: &Paths,
+                install_path: &Path,
+                content_roots: &[&Path],
+            ) -> Vec<PluginToolRecommendation> {
+                super::script_extender_tools::recommended_tools($title.id, install_path, content_roots)
+            }
+
+            fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+                super::script_extender_tools::detect_staged_tool($title.id, content_root)
             }
         }
     };
@@ -560,11 +663,13 @@ impl GamePlugin for OblivionRemasteredPlugin {
     }
 
     fn load_log_sources(&self, install_path: &Path) -> Vec<super::LogSource> {
-        extender_log_sources(
+        let mut sources = extender_log_sources(
             install_path,
             OBLIVION_REMASTERED_APP_ID,
             "oblivionremastered",
-        )
+        );
+        sources.extend(super::log_sources::ue4ss_log_sources(install_path));
+        sources
     }
 
     fn resolve_deploy_root(&self, install_path: &Path, relative: &Path) -> Result<PathBuf> {
@@ -593,6 +698,81 @@ impl GamePlugin for OblivionRemasteredPlugin {
         obr_data_dir(install_path)
             .map(|data| data_dir_plugin_skips(&data))
             .unwrap_or_default()
+    }
+
+    fn has_plugin_tools(&self) -> bool {
+        true
+    }
+
+    fn plugin_tools_status(
+        &self,
+        paths: &Paths,
+        game_id: &str,
+        install_path: &Path,
+    ) -> Vec<PluginToolStatus> {
+        ue4ss_tools::tools_status(paths, game_id, install_path, Some("OblivionRemastered"))
+    }
+
+    fn check_plugin_tool_updates<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PluginToolStatus>>> + Send + 'a>> {
+        Box::pin(ue4ss_tools::check_tool_updates(
+            paths,
+            game_id,
+            install_path,
+            Some("OblivionRemastered"),
+        ))
+    }
+
+    fn install_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        Box::pin(ue4ss_tools::install_tool(
+            paths,
+            game_id,
+            install_path,
+            Some("OblivionRemastered"),
+            tool_id,
+        ))
+    }
+
+    fn uninstall_plugin_tool<'a>(
+        &'a self,
+        paths: &'a Paths,
+        game_id: &'a str,
+        install_path: &'a Path,
+        tool_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<PluginToolActionResult>> + Send + 'a>> {
+        let id = tool_id.to_string();
+        Box::pin(async move {
+            ue4ss_tools::uninstall_tool(
+                paths,
+                game_id,
+                install_path,
+                Some("OblivionRemastered"),
+                &id,
+            )
+        })
+    }
+
+    fn recommended_plugin_tools(
+        &self,
+        _paths: &Paths,
+        install_path: &Path,
+        content_roots: &[&Path],
+    ) -> Vec<PluginToolRecommendation> {
+        ue4ss_tools::recommended_tools(install_path, Some("OblivionRemastered"), content_roots)
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        ue4ss_tools::detect_staged_tool(content_root)
     }
 }
 

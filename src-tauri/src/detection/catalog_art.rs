@@ -14,6 +14,7 @@ use super::DetectedGame;
 
 pub const NEGATIVE_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_CATALOG_COVER_BYTES: usize = 10 * 1024 * 1024;
+pub const RAFT_STEAM_APP_ID: u32 = 648_800;
 const INDEX_FILE_NAME: &str = "catalog-index.json";
 
 /// Parent folder `icons`, or a Steam `{appid}_icon` file. These are not posters.
@@ -109,6 +110,8 @@ impl CatalogCoverCache {
         &self,
         nexus_domain: Option<&str>,
         modio_game_id: Option<u32>,
+        steam_app_id: Option<u32>,
+        raftmodding_enabled: bool,
         now_secs: u64,
     ) -> CacheLookup {
         if let Some(key) = nexus_domain.and_then(nexus_cache_key) {
@@ -116,8 +119,18 @@ impl CatalogCoverCache {
                 return result;
             }
         }
+        if let Some(key) = steam_app_id.and_then(steam_cache_key) {
+            if let Some(result) = self.check_entry(&key, now_secs) {
+                return result;
+            }
+        }
         if let Some(key) = modio_game_id.and_then(modio_cache_key) {
             if let Some(result) = self.check_entry(&key, now_secs) {
+                return result;
+            }
+        }
+        if raftmodding_enabled {
+            if let Some(result) = self.check_entry(&raftmodding_cache_key(), now_secs) {
                 return result;
             }
         }
@@ -151,6 +164,32 @@ pub fn nexus_cache_key(domain: &str) -> Option<String> {
 
 pub fn modio_cache_key(game_id: u32) -> Option<String> {
     (game_id > 0).then(|| format!("modio:{game_id}"))
+}
+
+pub fn steam_cache_key(app_id: u32) -> Option<String> {
+    (app_id > 0).then(|| format!("steam:{app_id}"))
+}
+
+pub fn raftmodding_cache_key() -> String {
+    "raftmodding:raft".to_string()
+}
+
+/// Ordered keyless Steam CDN poster URLs (2:3 portrait preferred, landscape header fallback).
+pub fn steam_poster_urls(app_id: u32) -> Vec<String> {
+    if app_id == 0 {
+        return Vec::new();
+    }
+    vec![
+        format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900_2x.jpg"
+        ),
+        format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg"
+        ),
+        format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
+        ),
+    ]
 }
 
 pub fn image_extension_from_bytes(bytes: &[u8], url: &str) -> &'static str {
@@ -240,8 +279,18 @@ pub fn apply_cached_catalog_covers(games: &mut [DetectedGame], covers_dir: &Path
         if !needs_poster {
             continue;
         }
+        let steam_app_id = game
+            .install_path
+            .as_deref()
+            .and_then(crate::tools::executables::steam_app_id_from_install)
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&id| id > 0);
+        let is_raft = game
+            .plugin_id
+            .as_deref()
+            .is_some_and(crate::games::raftmodding_enabled_for_plugin);
         if let CacheLookup::Hit(entry) =
-            cache.lookup(game.nexus_domain.as_deref(), None, now)
+            cache.lookup(game.nexus_domain.as_deref(), None, steam_app_id, is_raft, now)
         {
             game.cover_path = entry.cover_path;
         }
@@ -264,8 +313,12 @@ pub fn apply_cached_catalog_covers_to_libraries(
             if game.cover_path.is_some() {
                 continue;
             }
+            let is_raft = game
+                .plugin_id
+                .as_deref()
+                .is_some_and(crate::games::raftmodding_enabled_for_plugin);
             let CacheLookup::Hit(entry) =
-                cache.lookup(game.nexus_domain.as_deref(), None, now)
+                cache.lookup(game.nexus_domain.as_deref(), None, None, is_raft, now)
             else {
                 continue;
             };
@@ -386,7 +439,7 @@ mod tests {
 
         let loaded = CatalogCoverCache::load(&covers_dir);
         assert_eq!(
-            loaded.lookup(Some("Cyberpunk2077"), Some(42), 2000),
+            loaded.lookup(Some("Cyberpunk2077"), Some(42), None, false, 2000),
             CacheLookup::Hit(CachedCatalogCover {
                 cover_path: Some(saved_path.clone()),
                 cover_url: Some("https://images.nexusmods.com/images/games/v2/952/tile.jpg".into()),
@@ -398,8 +451,79 @@ mod tests {
 
         std::fs::remove_file(&saved_path).unwrap();
         assert_eq!(
-            loaded.lookup(Some("Cyberpunk2077"), None, 2000),
+            loaded.lookup(Some("Cyberpunk2077"), None, None, false, 2000),
             CacheLookup::Miss
+        );
+    }
+
+    #[test]
+    fn steam_cache_key_poster_urls_and_lookup() {
+        assert_eq!(steam_cache_key(0), None);
+        assert_eq!(steam_cache_key(294100).as_deref(), Some("steam:294100"));
+        let urls = steam_poster_urls(294100);
+        assert_eq!(urls.len(), 3);
+        assert!(urls[0].contains("/294100/library_600x900_2x.jpg"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let covers_dir = dir.path().join("covers");
+        let path = write_cached_image(
+            &covers_dir,
+            "steam:294100",
+            &urls[0],
+            &[0xFF, 0xD8, 0xFF, 0xE0],
+        )
+        .unwrap();
+        let mut cache = CatalogCoverCache::default();
+        cache.insert(
+            "steam:294100".to_string(),
+            CachedCatalogCover {
+                cover_path: Some(path.clone()),
+                cover_url: Some(urls[0].clone()),
+                title: Some("RimWorld".into()),
+                fetched_at: 1000,
+                missing: false,
+            },
+        );
+        assert_eq!(
+            cache.lookup(None, None, Some(294100), false, 1500),
+            CacheLookup::Hit(CachedCatalogCover {
+                cover_path: Some(path),
+                cover_url: Some(urls[0].clone()),
+                title: Some("RimWorld".into()),
+                fetched_at: 1000,
+                missing: false,
+            })
+        );
+    }
+
+    #[test]
+    fn raftmodding_cache_lookup_hits_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers_dir = dir.path().join("covers");
+        let url = steam_poster_urls(RAFT_STEAM_APP_ID)[0].clone();
+        let key = raftmodding_cache_key();
+        let path = write_cached_image(&covers_dir, &key, &url, &[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        let mut cache = CatalogCoverCache::default();
+        cache.insert(
+            key,
+            CachedCatalogCover {
+                cover_path: Some(path.clone()),
+                cover_url: Some(url.clone()),
+                title: Some("Raft".into()),
+                fetched_at: 1000,
+                missing: false,
+            },
+        );
+        assert_eq!(cache.lookup(None, None, None, false, 1500), CacheLookup::Miss);
+        assert_eq!(
+            cache.lookup(None, None, None, true, 1500),
+            CacheLookup::Hit(CachedCatalogCover {
+                cover_path: Some(path),
+                cover_url: Some(url),
+                title: Some("Raft".into()),
+                fetched_at: 1000,
+                missing: false,
+            })
         );
     }
 
@@ -417,11 +541,11 @@ mod tests {
             },
         );
         assert_eq!(
-            cache.lookup(Some("unknown"), None, 1000 + NEGATIVE_CACHE_TTL_SECS - 1),
+            cache.lookup(Some("unknown"), None, None, false, 1000 + NEGATIVE_CACHE_TTL_SECS - 1),
             CacheLookup::Negative
         );
         assert_eq!(
-            cache.lookup(Some("unknown"), None, 1000 + NEGATIVE_CACHE_TTL_SECS),
+            cache.lookup(Some("unknown"), None, None, false, 1000 + NEGATIVE_CACHE_TTL_SECS),
             CacheLookup::Miss
         );
     }

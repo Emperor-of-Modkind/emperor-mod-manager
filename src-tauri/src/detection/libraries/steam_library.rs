@@ -29,6 +29,33 @@ pub struct SteamLibraryFolderInfo {
 pub struct RemoteSteamGame {
     pub appid: u32,
     pub name: String,
+    #[serde(default)]
+    pub playtime_minutes: Option<u32>,
+    #[serde(default)]
+    pub last_played: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalAppMeta {
+    pub playtime_minutes: Option<u32>,
+    pub last_played: Option<i64>,
+    pub is_hidden: bool,
+    pub is_favorite: bool,
+    pub collections: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DepotAcc {
+    maxsize: Option<u64>,
+    oslist: Option<String>,
+    has_dlc: bool,
+    has_language: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AssocAcc {
+    kind: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +75,135 @@ pub struct AppInfoEntry {
     pub library_capsule_rel: Option<String>,
     /// Relative CDN header path under `store_item_assets/steam/apps/{appid}/`.
     pub library_header_rel: Option<String>,
+    pub release_year: Option<u16>,
+    pub review_percentage: Option<u8>,
+    pub steam_deck: Option<String>,
+    pub genres: Vec<String>,
+    pub features: Vec<String>,
+    pub developer: Option<String>,
+    pub estimated_size_bytes: Option<u64>,
+    depots: HashMap<String, DepotAcc>,
+    associations: HashMap<String, AssocAcc>,
+}
+
+fn unix_secs_to_year(secs: i64) -> Option<u16> {
+    if secs <= 0 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days algorithm
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    if (1970..=2100).contains(&year) {
+        Some(year as u16)
+    } else {
+        None
+    }
+}
+
+fn steam_genre_name(id: &str) -> Option<&'static str> {
+    match id.trim() {
+        "1" => Some("Action"),
+        "2" => Some("Strategy"),
+        "3" => Some("RPG"),
+        "4" => Some("Casual"),
+        "9" => Some("Racing"),
+        "18" => Some("Sports"),
+        "23" => Some("Indie"),
+        "25" => Some("Adventure"),
+        "28" => Some("Simulation"),
+        "29" => Some("MMO"),
+        "37" => Some("Free to Play"),
+        "70" => Some("Early Access"),
+        _ => None,
+    }
+}
+
+fn steam_category_feature(key_lower: &str) -> Option<&'static str> {
+    match key_lower {
+        "category_2" => Some("singleplayer"),
+        "category_1" | "category_36" | "category_49" => Some("multiplayer"),
+        "category_9" | "category_38" | "category_39" | "category_48" => Some("coop"),
+        "category_23" => Some("cloud_saves"),
+        "category_30" => Some("workshop"),
+        "category_22" => Some("achievements"),
+        "category_28" => Some("controller_full"),
+        "category_18" => Some("controller_partial"),
+        "category_52" | "category_53" | "category_54" => Some("vr"),
+        "category_41" | "category_42" | "category_43" | "category_44" => Some("remote_play"),
+        _ => None,
+    }
+}
+
+fn push_unique_str(vec: &mut Vec<String>, val: &str) {
+    if !vec.iter().any(|existing| existing == val) {
+        vec.push(val.to_string());
+    }
+}
+
+impl AppInfoEntry {
+    fn finalize(&mut self) {
+        if self.developer.is_none() {
+            let mut keys: Vec<&String> = self.associations.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(a) = self.associations.get(k) {
+                    if a.kind
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("developer"))
+                    {
+                        if let Some(name) = a.name.as_deref().filter(|s| !s.is_empty()) {
+                            self.developer = Some(name.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if self.estimated_size_bytes.is_none() && !self.depots.is_empty() {
+            #[cfg(target_os = "linux")]
+            let preferred_os = "linux";
+            #[cfg(target_os = "macos")]
+            let preferred_os = "macos";
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let preferred_os = "windows";
+
+            let sum_for = |target_os: &str| -> u64 {
+                self.depots
+                    .values()
+                    .filter(|d| !d.has_dlc && !d.has_language)
+                    .filter(|d| match d.oslist.as_deref() {
+                        None => true,
+                        Some(os) => os
+                            .split(',')
+                            .any(|part| part.trim().eq_ignore_ascii_case(target_os)),
+                    })
+                    .filter_map(|d| d.maxsize)
+                    .sum()
+            };
+
+            let primary = sum_for(preferred_os);
+            let chosen = if primary > 0 {
+                primary
+            } else if preferred_os != "windows" {
+                sum_for("windows")
+            } else {
+                0
+            };
+            if chosen > 0 {
+                self.estimated_size_bytes = Some(chosen);
+            }
+        }
+        self.depots.clear();
+        self.associations.clear();
+    }
 }
 
 /// Discover all Steam installation root directories on the current OS.
@@ -196,53 +352,233 @@ fn collect_installed_app_ids(roots: &[PathBuf]) -> HashSet<u32> {
     installed
 }
 
-/// Extract app IDs referenced in `userdata/*/config/localconfig.vdf` under `"apps"`.
-fn collect_localconfig_app_ids(roots: &[PathBuf]) -> HashSet<u32> {
-    let mut ids = HashSet::new();
-    let app_key_re = Regex::new(r#"^\s*"(\d{2,8})"\s*$"#).expect("localconfig appid regex");
+/// Extract app IDs and local metadata (Playtime, LastPlayed, Hidden) from `localconfig.vdf`,
+/// plus user collections, favorites, and hidden lists from `cloud-storage-namespace-1.json`
+/// and legacy `sharedconfig.vdf`.
+pub fn collect_local_user_meta(roots: &[PathBuf]) -> HashMap<u32, LocalAppMeta> {
+    let mut map: HashMap<u32, LocalAppMeta> = HashMap::new();
     for root in roots {
         let userdata = root.join("userdata");
         let Ok(users) = fs::read_dir(&userdata) else {
             continue;
         };
         for user in users.flatten() {
-            let cfg = user.path().join("config").join("localconfig.vdf");
-            let Ok(text) = fs::read_to_string(&cfg) else {
-                continue;
-            };
-            let mut in_apps = false;
-            let mut depth: i32 = 0;
-            let mut apps_depth: i32 = -1;
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if !in_apps && trimmed.eq_ignore_ascii_case("\"apps\"") {
-                    in_apps = true;
-                    apps_depth = depth + 1;
-                    continue;
+            let user_dir = user.path();
+            let cfg = user_dir.join("config").join("localconfig.vdf");
+            if let Ok(text) = fs::read_to_string(&cfg) {
+                parse_localconfig_apps_meta(&text, &mut map);
+            }
+            let cloud = user_dir
+                .join("config")
+                .join("cloudstorage")
+                .join("cloud-storage-namespace-1.json");
+            if let Ok(text) = fs::read_to_string(&cloud) {
+                parse_steam_cloud_collections(&text, &mut map);
+            }
+            let shared = user_dir.join("7").join("remote").join("sharedconfig.vdf");
+            if let Ok(text) = fs::read_to_string(&shared) {
+                parse_sharedconfig_tags(&text, &mut map);
+            }
+        }
+    }
+    map
+}
+
+pub fn parse_localconfig_apps_meta(text: &str, out: &mut HashMap<u32, LocalAppMeta>) {
+    let app_key_re = Regex::new(r#"^\s*"(\d{2,8})"\s*$"#).expect("localconfig appid regex");
+    let kv_re = Regex::new(r#"^\s*"([^"]+)"\s+"([^"]*)"\s*$"#).expect("localconfig kv regex");
+    let mut in_apps = false;
+    let mut depth: i32 = 0;
+    let mut apps_depth: i32 = -1;
+    let mut current_app: Option<u32> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_apps && trimmed.eq_ignore_ascii_case("\"apps\"") {
+            in_apps = true;
+            apps_depth = depth + 1;
+            continue;
+        }
+        if trimmed == "{" {
+            depth += 1;
+            continue;
+        }
+        if trimmed == "}" {
+            depth -= 1;
+            if in_apps && depth == apps_depth {
+                current_app = None;
+            }
+            if in_apps && depth < apps_depth {
+                in_apps = false;
+                apps_depth = -1;
+                current_app = None;
+            }
+            continue;
+        }
+        if in_apps && depth == apps_depth {
+            if let Some(cap) = app_key_re.captures(trimmed) {
+                if let Ok(id) = cap[1].parse::<u32>() {
+                    out.entry(id).or_default();
+                    current_app = Some(id);
                 }
-                if trimmed == "{" {
-                    depth += 1;
-                    continue;
-                }
-                if trimmed == "}" {
-                    depth -= 1;
-                    if in_apps && depth < apps_depth {
-                        in_apps = false;
-                        apps_depth = -1;
-                    }
-                    continue;
-                }
-                if in_apps && depth == apps_depth {
-                    if let Some(cap) = app_key_re.captures(trimmed) {
-                        if let Ok(id) = cap[1].parse::<u32>() {
-                            ids.insert(id);
+            }
+        } else if in_apps && depth == apps_depth + 1 {
+            if let Some(appid) = current_app {
+                if let Some(cap) = kv_re.captures(trimmed) {
+                    let key = cap[1].to_ascii_lowercase();
+                    let val = cap[2].trim();
+                    let entry = out.entry(appid).or_default();
+                    if key == "playtime" {
+                        if let Ok(mins) = val.parse::<u32>() {
+                            if mins > 0 {
+                                entry.playtime_minutes = Some(
+                                    entry.playtime_minutes.map_or(mins, |prev| prev.max(mins)),
+                                );
+                            }
                         }
+                    } else if key == "lastplayed" {
+                        if let Ok(ts) = val.parse::<i64>() {
+                            if ts > 0 {
+                                entry.last_played =
+                                    Some(entry.last_played.map_or(ts, |prev| prev.max(ts)));
+                            }
+                        }
+                    } else if key == "hidden" && val == "1" {
+                        entry.is_hidden = true;
                     }
                 }
             }
         }
     }
-    ids
+}
+
+/// Parse Steam's `cloud-storage-namespace-1.json` for user collections, favorites, and hidden apps.
+pub fn parse_steam_cloud_collections(json: &str, out: &mut HashMap<u32, LocalAppMeta>) {
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return;
+    };
+    for pair in entries {
+        let Some(arr) = pair.as_array() else {
+            continue;
+        };
+        let Some(key) = arr.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !key.starts_with("user-collections.") {
+            continue;
+        }
+        let Some(obj) = arr.get(1) else {
+            continue;
+        };
+        if obj.get("is_deleted").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(raw_val) = obj.get("value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(col) = serde_json::from_str::<serde_json::Value>(raw_val) else {
+            continue;
+        };
+        let col_id = col
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let col_name = col
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(added) = col.get("added").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for id_val in added {
+            let Some(appid) = id_val.as_u64().map(|v| v as u32) else {
+                continue;
+            };
+            let meta = out.entry(appid).or_default();
+            if col_id.eq_ignore_ascii_case("favorite") {
+                meta.is_favorite = true;
+            } else if col_id.eq_ignore_ascii_case("hidden") {
+                meta.is_hidden = true;
+            } else if let Some(name) = col_name {
+                push_unique_str(&mut meta.collections, name);
+            }
+        }
+    }
+}
+
+/// Parse legacy `sharedconfig.vdf` for `tags` (`favorite` and custom collections) and `Hidden`.
+pub fn parse_sharedconfig_tags(text: &str, out: &mut HashMap<u32, LocalAppMeta>) {
+    let app_key_re = Regex::new(r#"^\s*"(\d{2,8})"\s*$"#).expect("sharedconfig appid regex");
+    let kv_re = Regex::new(r#"^\s*"([^"]+)"\s+"([^"]*)"\s*$"#).expect("sharedconfig kv regex");
+    let mut in_apps = false;
+    let mut depth: i32 = 0;
+    let mut apps_depth: i32 = -1;
+    let mut current_app: Option<u32> = None;
+    let mut in_tags = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_apps && trimmed.eq_ignore_ascii_case("\"apps\"") {
+            in_apps = true;
+            apps_depth = depth + 1;
+            continue;
+        }
+        if in_apps && current_app.is_some() && depth == apps_depth + 1 && trimmed.eq_ignore_ascii_case("\"tags\"") {
+            in_tags = true;
+            continue;
+        }
+        if trimmed == "{" {
+            depth += 1;
+            continue;
+        }
+        if trimmed == "}" {
+            depth -= 1;
+            if in_tags && depth <= apps_depth + 1 {
+                in_tags = false;
+            }
+            if in_apps && depth == apps_depth {
+                current_app = None;
+            }
+            if in_apps && depth < apps_depth {
+                in_apps = false;
+                apps_depth = -1;
+                current_app = None;
+            }
+            continue;
+        }
+        if in_apps && depth == apps_depth {
+            if let Some(cap) = app_key_re.captures(trimmed) {
+                if let Ok(id) = cap[1].parse::<u32>() {
+                    current_app = Some(id);
+                }
+            }
+        } else if in_apps && depth == apps_depth + 1 {
+            if let Some(appid) = current_app {
+                if let Some(cap) = kv_re.captures(trimmed) {
+                    if cap[1].eq_ignore_ascii_case("hidden") && cap[2].trim() == "1" {
+                        out.entry(appid).or_default().is_hidden = true;
+                    }
+                }
+            }
+        } else if in_tags && depth == apps_depth + 2 {
+            if let Some(appid) = current_app {
+                if let Some(cap) = kv_re.captures(trimmed) {
+                    let tag = cap[2].trim();
+                    if tag.is_empty() {
+                        continue;
+                    }
+                    let meta = out.entry(appid).or_default();
+                    if tag.eq_ignore_ascii_case("favorite") {
+                        meta.is_favorite = true;
+                    } else {
+                        push_unique_str(&mut meta.collections, tag);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Parse Steam's binary `appcache/packageinfo.vdf` to collect owned app IDs.
@@ -409,6 +745,7 @@ pub fn parse_appinfo_games(bytes: &[u8]) -> HashMap<u32, AppInfoEntry> {
             &mut entry,
         );
         if !entry.name.is_empty() && entry.app_type.eq_ignore_ascii_case("game") {
+            entry.finalize();
             out.insert(app_id, entry);
         }
         cur.set_position(entry_end);
@@ -438,7 +775,11 @@ fn parse_appinfo_bvdf(
                 let val = read_cstr(cur)?;
                 record_appinfo_string(path, &key, val, out);
             }
-            0x02 | 0x03 | 0x04 | 0x06 => skip_bytes(cur, 4)?,
+            0x02 => {
+                let val = read_u32_le(cur)?;
+                record_appinfo_u32(path, &key, val, out);
+            }
+            0x03 | 0x04 | 0x06 => skip_bytes(cur, 4)?,
             0x05 => loop {
                 if read_u16_le(cur)? == 0 {
                     break;
@@ -455,55 +796,175 @@ fn parse_appinfo_bvdf(
     }
 }
 
+fn record_appinfo_u32(path: &[String], key: &str, val: u32, out: &mut AppInfoEntry) {
+    let key_lower = key.to_ascii_lowercase();
+    if let Some(common_idx) = path.iter().position(|p| p == "common") {
+        let rel = &path[common_idx + 1..];
+        match rel {
+            [] => {
+                if key_lower == "steam_release_date" && out.release_year.is_none() {
+                    out.release_year = unix_secs_to_year(val as i64);
+                } else if key_lower == "review_percentage" && val <= 100 {
+                    out.review_percentage = Some(val as u8);
+                }
+            }
+            [a] if a == "steam_deck_compatibility" && key_lower == "category" => {
+                out.steam_deck = match val {
+                    3 => Some("verified".to_string()),
+                    2 => Some("playable".to_string()),
+                    1 => Some("unsupported".to_string()),
+                    _ => out.steam_deck.clone(),
+                };
+            }
+            [a] if a == "category" && val == 1 => {
+                if let Some(feat) = steam_category_feature(&key_lower) {
+                    push_unique_str(&mut out.features, feat);
+                }
+            }
+            [a] if a == "genres" => {
+                if let Some(name) = steam_genre_name(&val.to_string()) {
+                    push_unique_str(&mut out.genres, name);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if let Some(depots_idx) = path.iter().position(|p| p == "depots") {
+        let rel = &path[depots_idx + 1..];
+        if let [depot_id] = rel {
+            if depot_id.chars().all(|c| c.is_ascii_digit()) {
+                let acc = out.depots.entry(depot_id.clone()).or_default();
+                if key_lower == "maxsize" && val > 0 {
+                    acc.maxsize = Some(val as u64);
+                } else if key_lower == "dlcappid" && val > 0 {
+                    acc.has_dlc = true;
+                }
+            }
+        }
+    }
+}
+
 fn record_appinfo_string(path: &[String], key: &str, val: String, out: &mut AppInfoEntry) {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         return;
     }
     let key_lower = key.to_ascii_lowercase();
-    let Some(common_idx) = path.iter().position(|p| p == "common") else {
-        return;
-    };
-    let rel = &path[common_idx + 1..];
-    match rel {
-        [] => {
-            if key_lower == "name" && out.name.is_empty() {
-                out.name = trimmed.to_string();
-            } else if key_lower == "type" {
-                out.app_type = trimmed.to_string();
-            } else if key_lower == "oslist" {
-                out.oslist = trimmed
-                    .split(',')
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect();
+    if let Some(common_idx) = path.iter().position(|p| p == "common") {
+        let rel = &path[common_idx + 1..];
+        match rel {
+            [] => {
+                if key_lower == "name" && out.name.is_empty() {
+                    out.name = trimmed.to_string();
+                } else if key_lower == "type" {
+                    out.app_type = trimmed.to_string();
+                } else if key_lower == "oslist" {
+                    out.oslist = trimmed
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                } else if key_lower == "steam_release_date" && out.release_year.is_none() {
+                    if let Ok(ts) = trimmed.parse::<i64>() {
+                        out.release_year = unix_secs_to_year(ts);
+                    }
+                } else if key_lower == "review_percentage" {
+                    if let Ok(pct) = trimmed.parse::<u8>() {
+                        if pct <= 100 {
+                            out.review_percentage = Some(pct);
+                        }
+                    }
+                } else if key_lower == "controller_support" {
+                    if trimmed.eq_ignore_ascii_case("full") {
+                        push_unique_str(&mut out.features, "controller_full");
+                    } else if trimmed.eq_ignore_ascii_case("partial") {
+                        push_unique_str(&mut out.features, "controller_partial");
+                    }
+                }
             }
-        }
-        [a, b, c] if a == "library_assets_full" && b == "library_capsule" && (c == "image" || c == "image2x") => {
-            // Prefer `english` and prefer 1x `image` (or set if empty).
-            if key_lower == "english" {
-                if c == "image" || out.library_capsule_rel.is_none() {
+            [a] if a == "steam_deck_compatibility" && key_lower == "category" => {
+                out.steam_deck = match trimmed {
+                    "3" => Some("verified".to_string()),
+                    "2" => Some("playable".to_string()),
+                    "1" => Some("unsupported".to_string()),
+                    _ => out.steam_deck.clone(),
+                };
+            }
+            [a] if a == "category" && trimmed == "1" => {
+                if let Some(feat) = steam_category_feature(&key_lower) {
+                    push_unique_str(&mut out.features, feat);
+                }
+            }
+            [a] if a == "genres" => {
+                if let Some(name) = steam_genre_name(trimmed) {
+                    push_unique_str(&mut out.genres, name);
+                }
+            }
+            [a, idx] if a == "associations" => {
+                let acc = out.associations.entry(idx.clone()).or_default();
+                if key_lower == "type" {
+                    acc.kind = Some(trimmed.to_string());
+                } else if key_lower == "name" {
+                    acc.name = Some(trimmed.to_string());
+                }
+            }
+            [a, b, c] if a == "library_assets_full" && b == "library_capsule" && (c == "image" || c == "image2x") => {
+                // Prefer `english` and prefer 1x `image` (or set if empty).
+                if key_lower == "english" {
+                    if c == "image" || out.library_capsule_rel.is_none() {
+                        out.library_capsule_rel = Some(trimmed.to_string());
+                    }
+                } else if out.library_capsule_rel.is_none() {
                     out.library_capsule_rel = Some(trimmed.to_string());
                 }
-            } else if out.library_capsule_rel.is_none() {
-                out.library_capsule_rel = Some(trimmed.to_string());
             }
-        }
-        [a, b, c] if a == "library_assets_full" && b == "library_header" && (c == "image" || c == "image2x") => {
-            if key_lower == "english" {
-                if c == "image" || out.library_header_rel.is_none() {
+            [a, b, c] if a == "library_assets_full" && b == "library_header" && (c == "image" || c == "image2x") => {
+                if key_lower == "english" {
+                    if c == "image" || out.library_header_rel.is_none() {
+                        out.library_header_rel = Some(trimmed.to_string());
+                    }
+                } else if out.library_header_rel.is_none() {
                     out.library_header_rel = Some(trimmed.to_string());
                 }
-            } else if out.library_header_rel.is_none() {
-                out.library_header_rel = Some(trimmed.to_string());
             }
-        }
-        [a] if a == "header_image" => {
-            if out.library_header_rel.is_none() || key_lower == "english" {
-                out.library_header_rel = Some(trimmed.to_string());
+            [a] if a == "header_image" => {
+                if out.library_header_rel.is_none() || key_lower == "english" {
+                    out.library_header_rel = Some(trimmed.to_string());
+                }
             }
+            _ => {}
         }
-        _ => {}
+        return;
+    }
+
+    if let Some(depots_idx) = path.iter().position(|p| p == "depots") {
+        let rel = &path[depots_idx + 1..];
+        match rel {
+            [depot_id] if depot_id.chars().all(|c| c.is_ascii_digit()) => {
+                let acc = out.depots.entry(depot_id.clone()).or_default();
+                if key_lower == "maxsize" {
+                    if let Ok(sz) = trimmed.parse::<u64>() {
+                        if sz > 0 {
+                            acc.maxsize = Some(sz);
+                        }
+                    }
+                } else if key_lower == "dlcappid" {
+                    acc.has_dlc = true;
+                }
+            }
+            [depot_id, sub]
+                if depot_id.chars().all(|c| c.is_ascii_digit()) && sub == "config" =>
+            {
+                let acc = out.depots.entry(depot_id.clone()).or_default();
+                if key_lower == "oslist" {
+                    acc.oslist = Some(trimmed.to_ascii_lowercase());
+                } else if key_lower == "language" && !trimmed.eq_ignore_ascii_case("english") {
+                    acc.has_language = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -769,7 +1230,21 @@ pub fn parse_steam_web_api_owned(json: &str) -> Result<Vec<RemoteSteamGame>, Str
             .unwrap_or("")
             .to_string();
         if !name.is_empty() {
-            out.push(RemoteSteamGame { appid, name });
+            let playtime_minutes = g
+                .get("playtime_forever")
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .map(|v| v.min(u32::MAX as u64) as u32);
+            let last_played = g
+                .get("rtime_last_played")
+                .and_then(|v| v.as_i64())
+                .filter(|&v| v > 0);
+            out.push(RemoteSteamGame {
+                appid,
+                name,
+                playtime_minutes,
+                last_played,
+            });
         }
     }
     Ok(out)
@@ -786,6 +1261,7 @@ pub fn parse_steam_profile_xml(xml: &str) -> Result<Vec<RemoteSteamGame>, String
     let mut current_tag = String::new();
     let mut cur_id: Option<u32> = None;
     let mut cur_name: Option<String> = None;
+    let mut cur_playtime: Option<u32> = None;
     let mut out = Vec::new();
 
     loop {
@@ -796,6 +1272,7 @@ pub fn parse_steam_profile_xml(xml: &str) -> Result<Vec<RemoteSteamGame>, String
                     in_game = true;
                     cur_id = None;
                     cur_name = None;
+                    cur_playtime = None;
                 } else if in_game {
                     current_tag = name;
                 }
@@ -810,6 +1287,13 @@ pub fn parse_steam_profile_xml(xml: &str) -> Result<Vec<RemoteSteamGame>, String
                     cur_id = s.parse::<u32>().ok();
                 } else if current_tag == "name" && !s.is_empty() {
                     cur_name = Some(s.to_string());
+                } else if current_tag == "hoursOnRecord" && !s.is_empty() {
+                    let cleaned = s.replace(',', "");
+                    if let Ok(hours) = cleaned.parse::<f64>() {
+                        if hours > 0.0 {
+                            cur_playtime = Some((hours * 60.0).round() as u32);
+                        }
+                    }
                 }
             }
             Ok(Event::CData(e)) if in_game => {
@@ -822,7 +1306,12 @@ pub fn parse_steam_profile_xml(xml: &str) -> Result<Vec<RemoteSteamGame>, String
                 let name = e.name().as_ref().to_string();
                 if name == "game" {
                     if let (Some(appid), Some(title)) = (cur_id.take(), cur_name.take()) {
-                        out.push(RemoteSteamGame { appid, name: title });
+                        out.push(RemoteSteamGame {
+                            appid,
+                            name: title,
+                            playtime_minutes: cur_playtime.take(),
+                            last_played: None,
+                        });
                     }
                     in_game = false;
                 }
@@ -932,7 +1421,8 @@ pub async fn scan_steam_library(
 
     let installed_ids = collect_installed_app_ids(&roots);
     let mut appinfo_map: HashMap<u32, AppInfoEntry> = HashMap::new();
-    let mut owned_ids: HashSet<u32> = collect_localconfig_app_ids(&roots);
+    let local_meta = collect_local_user_meta(&roots);
+    let mut owned_ids: HashSet<u32> = local_meta.keys().copied().collect();
 
     for root in &roots {
         let pkg_path = root.join("appcache").join("packageinfo.vdf");
@@ -947,11 +1437,21 @@ pub async fn scan_steam_library(
         }
     }
 
-    let mut games_by_id: HashMap<u32, (String, Vec<String>)> = HashMap::new();
+    let mut games_by_id: HashMap<u32, (String, Vec<String>, Option<u32>, Option<i64>)> =
+        HashMap::new();
     // Add local owned games that exist in appinfo as type=="game"
     for &appid in &owned_ids {
         if let Some(info) = appinfo_map.get(&appid) {
-            games_by_id.insert(appid, (info.name.clone(), info.oslist.clone()));
+            let lm = local_meta.get(&appid);
+            games_by_id.insert(
+                appid,
+                (
+                    info.name.clone(),
+                    info.oslist.clone(),
+                    lm.and_then(|m| m.playtime_minutes),
+                    lm.and_then(|m| m.last_played),
+                ),
+            );
         }
     }
 
@@ -980,7 +1480,21 @@ pub async fn scan_steam_library(
                             .get(&rg.appid)
                             .map(|i| i.oslist.clone())
                             .unwrap_or_else(|| vec!["windows".to_string()]);
-                        games_by_id.entry(rg.appid).or_insert((rg.name, oslist));
+                        let entry = games_by_id.entry(rg.appid).or_insert_with(|| {
+                            let lm = local_meta.get(&rg.appid);
+                            (
+                                rg.name,
+                                oslist,
+                                lm.and_then(|m| m.playtime_minutes),
+                                lm.and_then(|m| m.last_played),
+                            )
+                        });
+                        if let Some(mins) = rg.playtime_minutes {
+                            entry.2 = Some(entry.2.map_or(mins, |prev| prev.max(mins)));
+                        }
+                        if let Some(lp) = rg.last_played {
+                            entry.3 = Some(entry.3.map_or(lp, |prev| prev.max(lp)));
+                        }
                     }
                 }
                 Err(err) => {
@@ -1004,13 +1518,14 @@ pub async fn scan_steam_library(
 
     let total_owned = games_by_id.len();
     let mut games: Vec<LibraryGame> = Vec::new();
-    for (appid, (title, oslist)) in games_by_id {
+    for (appid, (title, oslist, playtime_minutes, last_played)) in games_by_id {
         if installed_ids.contains(&appid) {
             continue;
         }
+        let info = appinfo_map.get(&appid);
         let cover_path = local_steam_cover(&roots, appid);
         let mut cdn_urls = if cover_path.is_none() {
-            steam_cdn_cover_urls(appid, appinfo_map.get(&appid))
+            steam_cdn_cover_urls(appid, info)
         } else {
             Vec::new()
         };
@@ -1024,20 +1539,42 @@ pub async fn scan_steam_library(
         } else {
             oslist
         };
+        let install_size_bytes = info.and_then(|i| i.estimated_size_bytes);
         let mut game = finish_library_game(
             LibrarySource::Steam,
             appid.to_string(),
             title,
             cover_path,
             cover_url,
-            None,
+            install_size_bytes,
             platforms,
             false,
             LibraryGameMeta::default(),
         );
         game.cover_fallbacks = cdn_urls;
+        game.playtime_minutes = playtime_minutes;
+        game.last_played = last_played;
+        game.store_url = Some(format!("https://store.steampowered.com/app/{appid}"));
+        if let Some(i) = info {
+            game.release_year = i.release_year;
+            game.review_percentage = i.review_percentage;
+            game.steam_deck = i.steam_deck.clone();
+            game.genres = i.genres.clone();
+            game.features = i.features.clone();
+            game.developer = i.developer.clone();
+        }
+        if let Some(lm) = local_meta.get(&appid) {
+            game.is_favorite = lm.is_favorite;
+            game.is_hidden = lm.is_hidden;
+            game.collections = lm.collections.clone();
+        }
         games.push(game);
     }
+
+    let free_disk_bytes = steam_library_folders_with_space()
+        .into_iter()
+        .filter_map(|f| f.free_bytes)
+        .max();
 
     Some(LibrarySection {
         source: LibrarySource::Steam,
@@ -1045,6 +1582,7 @@ pub async fn scan_steam_library(
         total_owned,
         games,
         warning,
+        free_disk_bytes,
     })
 }
 
@@ -1264,5 +1802,134 @@ mod tests {
 
         let found_grid = local_steam_cover(&[dir.path().to_path_buf()], 570);
         assert_eq!(found_grid.as_deref(), Some(grid.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn parses_rich_appinfo_metadata_and_depot_size() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x0756_4428u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut body = vec![0u8; 60];
+        body.push(0x00);
+        body.extend_from_slice(b"appinfo\0");
+        body.push(0x00);
+        body.extend_from_slice(b"common\0");
+        body.push(0x01);
+        body.extend_from_slice(b"name\0Skyrim SE\0");
+        body.push(0x01);
+        body.extend_from_slice(b"type\0Game\0");
+        body.push(0x01);
+        body.extend_from_slice(b"steam_release_date\01477612800\0"); // 2016-10-28
+        body.push(0x01);
+        body.extend_from_slice(b"review_percentage\094\0");
+        body.push(0x01);
+        body.extend_from_slice(b"controller_support\0full\0");
+        body.push(0x00);
+        body.extend_from_slice(b"steam_deck_compatibility\0");
+        body.push(0x01);
+        body.extend_from_slice(b"category\02\0");
+        body.push(0x08);
+        body.push(0x00);
+        body.extend_from_slice(b"genres\0");
+        body.push(0x01);
+        body.extend_from_slice(b"0\03\0"); // RPG
+        body.push(0x08);
+        body.push(0x00);
+        body.extend_from_slice(b"category\0");
+        body.push(0x01);
+        body.extend_from_slice(b"category_2\01\0"); // singleplayer
+        body.push(0x01);
+        body.extend_from_slice(b"category_23\01\0"); // cloud_saves
+        body.push(0x01);
+        body.extend_from_slice(b"category_30\01\0"); // workshop
+        body.push(0x08);
+        body.push(0x00);
+        body.extend_from_slice(b"associations\0");
+        body.push(0x00);
+        body.extend_from_slice(b"0\0");
+        body.push(0x01);
+        body.extend_from_slice(b"type\0developer\0");
+        body.push(0x01);
+        body.extend_from_slice(b"name\0Bethesda Game Studios\0");
+        body.push(0x08);
+        body.push(0x08);
+        body.push(0x08); // end common
+        body.push(0x00);
+        body.extend_from_slice(b"depots\0");
+        body.push(0x00);
+        body.extend_from_slice(b"489831\0");
+        body.push(0x01);
+        body.extend_from_slice(b"maxsize\012000000000\0");
+        body.push(0x00);
+        body.extend_from_slice(b"config\0");
+        body.push(0x01);
+        body.extend_from_slice(b"oslist\0windows\0");
+        body.push(0x08);
+        body.push(0x08);
+        body.push(0x08); // end depots
+        body.push(0x08); // end appinfo
+        body.push(0x08); // end root
+
+        buf.extend_from_slice(&489830u32.to_le_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let map = parse_appinfo_games(&buf);
+        let skyrim = map.get(&489830).unwrap();
+        assert_eq!(skyrim.release_year, Some(2016));
+        assert_eq!(skyrim.review_percentage, Some(94));
+        assert_eq!(skyrim.steam_deck.as_deref(), Some("playable"));
+        assert_eq!(skyrim.genres, vec!["RPG"]);
+        assert!(skyrim.features.contains(&"singleplayer".to_string()));
+        assert!(skyrim.features.contains(&"cloud_saves".to_string()));
+        assert!(skyrim.features.contains(&"workshop".to_string()));
+        assert!(skyrim.features.contains(&"controller_full".to_string()));
+        assert_eq!(skyrim.developer.as_deref(), Some("Bethesda Game Studios"));
+        assert_eq!(skyrim.estimated_size_bytes, Some(12_000_000_000));
+    }
+
+    #[test]
+    fn parses_localconfig_playtime_and_cloud_collections() {
+        let vdf = r#"
+        "UserLocalConfigStore"
+        {
+            "Software"
+            {
+                "Valve"
+                {
+                    "Steam"
+                    {
+                        "apps"
+                        {
+                            "489830"
+                            {
+                                "LastPlayed" "1700000000"
+                                "Playtime" "1250"
+                            }
+                            "999"
+                            {
+                                "Hidden" "1"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#;
+        let mut map = HashMap::new();
+        parse_localconfig_apps_meta(vdf, &mut map);
+        assert_eq!(map[&489830].playtime_minutes, Some(1250));
+        assert_eq!(map[&489830].last_played, Some(1700000000));
+        assert!(map[&999].is_hidden);
+
+        let cloud = r#"[
+            ["user-collections.favorite", {"value": "{\"id\":\"favorite\",\"added\":[489830]}"}],
+            ["user-collections.uc-rpg", {"value": "{\"id\":\"uc-rpg\",\"name\":\"Modded RPGs\",\"added\":[489830]}"}]
+        ]"#;
+        parse_steam_cloud_collections(cloud, &mut map);
+        assert!(map[&489830].is_favorite);
+        assert_eq!(map[&489830].collections, vec!["Modded RPGs"]);
     }
 }

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api } from "./api";
 import type { AppInfo } from "./types";
-import appLogo from "./assets/app-logo.png";
+import appLogo from "./assets/app-logo.svg";
 
 const DesktopApp = lazy(() => import("./App"));
 const MobileApp = lazy(() => import("./MobileApp"));

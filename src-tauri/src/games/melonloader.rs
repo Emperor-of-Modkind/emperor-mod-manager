@@ -73,6 +73,88 @@ macro_rules! melonloader_plugin {
             fn resolve_deploy_root(&self, install_path: &Path, relative: &Path) -> Result<PathBuf> {
                 Ok(resolve_melon_deploy(install_path, relative))
             }
+
+            fn has_plugin_tools(&self) -> bool {
+                true
+            }
+
+            fn plugin_tools_status(
+                &self,
+                paths: &crate::config::Paths,
+                game_id: &str,
+                install_path: &Path,
+            ) -> Vec<super::PluginToolStatus> {
+                super::melonloader_tools::tools_status(paths, game_id, install_path)
+            }
+
+            fn check_plugin_tool_updates<'a>(
+                &'a self,
+                paths: &'a crate::config::Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<super::PluginToolStatus>>> + Send + 'a>,
+            > {
+                Box::pin(super::melonloader_tools::check_tool_updates(
+                    paths,
+                    game_id,
+                    install_path,
+                ))
+            }
+
+            fn install_plugin_tool<'a>(
+                &'a self,
+                paths: &'a crate::config::Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<super::PluginToolActionResult>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(super::melonloader_tools::install_tool(
+                    paths,
+                    game_id,
+                    install_path,
+                    $domain,
+                    tool_id,
+                ))
+            }
+
+            fn uninstall_plugin_tool<'a>(
+                &'a self,
+                paths: &'a crate::config::Paths,
+                game_id: &'a str,
+                install_path: &'a Path,
+                tool_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<super::PluginToolActionResult>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = tool_id.to_string();
+                Box::pin(async move {
+                    super::melonloader_tools::uninstall_tool(paths, game_id, install_path, &id)
+                })
+            }
+
+            fn recommended_plugin_tools(
+                &self,
+                _paths: &crate::config::Paths,
+                install_path: &Path,
+                content_roots: &[&Path],
+            ) -> Vec<super::PluginToolRecommendation> {
+                super::melonloader_tools::recommended_tools(install_path, content_roots)
+            }
+
+            fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+                super::melonloader_tools::detect_staged_tool(content_root)
+            }
         }
     };
 }

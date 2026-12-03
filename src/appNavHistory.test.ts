@@ -69,4 +69,17 @@ describe("AppNavHistory", () => {
     expect(previous).toEqual(entry("library"));
     expect(previous?.libraryDetail).toBeNull();
   });
+
+  it("preserves libraryTab across back and forward navigation", () => {
+    const journal = new AppNavHistory(entry("library", { libraryTab: "games" }));
+    journal.push(entry("library", { libraryTab: "collections", savedDetailId: "saved-1" }));
+    expect(journal.current().libraryTab).toBe("collections");
+    expect(journal.current().savedDetailId).toBe("saved-1");
+    const back = journal.back();
+    expect(back?.libraryTab).toBe("games");
+    expect(back?.savedDetailId).toBeNull();
+    const fwd = journal.forward();
+    expect(fwd?.libraryTab).toBe("collections");
+    expect(fwd?.savedDetailId).toBe("saved-1");
+  });
 });

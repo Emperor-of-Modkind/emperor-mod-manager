@@ -64,6 +64,17 @@ pub fn scan_epic_catalog(catcache_path: &Path, manifests_dir: &Path) -> Option<L
 
         let cover_url = tall_key_image(&item);
         let external_id = format!("{namespace}:{catalog_item_id}:{app_name}");
+        let developer = str_field(&item, "developer");
+        let description = str_field(&item, "description").map(|s| {
+            if s.chars().count() > 400 {
+                let truncated: String = s.chars().take(397).collect();
+                format!("{truncated}…")
+            } else {
+                s
+            }
+        });
+        let platforms = release_platforms(&item);
+        let release_year = release_year(&item);
         let metadata = LibraryGameMeta {
             epic_namespace: Some(namespace),
             epic_catalog_item_id: Some(catalog_item_id),
@@ -71,17 +82,21 @@ pub fn scan_epic_catalog(catcache_path: &Path, manifests_dir: &Path) -> Option<L
             ..LibraryGameMeta::default()
         };
 
-        games.push(finish_library_game(
+        let mut game = finish_library_game(
             LibrarySource::EpicLauncher,
             external_id,
             title,
             None,
             cover_url,
             None,
-            vec!["windows".to_string()],
+            platforms,
             false,
             metadata,
-        ));
+        );
+        game.developer = developer;
+        game.description = description;
+        game.release_year = release_year;
+        games.push(game);
     }
 
     if total_owned == 0 {
@@ -94,6 +109,7 @@ pub fn scan_epic_catalog(catcache_path: &Path, manifests_dir: &Path) -> Option<L
         total_owned,
         games,
         warning: None,
+        free_disk_bytes: None,
     })
 }
 
@@ -150,6 +166,47 @@ fn first_release_app_id(item: &Value) -> Option<String> {
         .and_then(Value::as_array)?
         .iter()
         .find_map(|r| str_field(r, "appId"))
+}
+
+fn release_platforms(item: &Value) -> Vec<String> {
+    let mut plats = Vec::new();
+    if let Some(arr) = item.get("releaseInfo").and_then(Value::as_array) {
+        for r in arr {
+            if let Some(p_arr) = r.get("platform").and_then(Value::as_array) {
+                for p in p_arr {
+                    if let Some(s) = p.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "windows" | "win32" => "windows",
+                            "mac" | "macos" => "macos",
+                            "linux" => "linux",
+                            _ => continue,
+                        };
+                        if !plats.iter().any(|e| e == norm) {
+                            plats.push(norm.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if plats.is_empty() {
+        plats.push("windows".to_string());
+    }
+    plats
+}
+
+fn release_year(item: &Value) -> Option<u16> {
+    let date_str = item
+        .get("releaseInfo")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|r| str_field(r, "dateAdded"))?;
+    let year = date_str.get(..4)?.parse::<u16>().ok()?;
+    if (1970..=2100).contains(&year) {
+        Some(year)
+    } else {
+        None
+    }
 }
 
 fn tall_key_image(item: &Value) -> Option<String> {

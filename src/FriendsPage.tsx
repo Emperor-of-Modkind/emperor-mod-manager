@@ -99,6 +99,7 @@ export type FriendsPageProps = {
   catalogCovers?: Record<string, string | null>;
   catalogTitles?: Record<string, string | null>;
   activeGameId: string | null;
+  homeSignal?: number;
   scrollRef?: RefObject<HTMLElement | null>;
   installedShareIds?: Set<string>;
   resolveGameCover?: (game: ManagedGame) => string | null;
@@ -292,6 +293,7 @@ export function FriendsPage({
   catalogCovers,
   catalogTitles,
   activeGameId,
+  homeSignal = 0,
   scrollRef,
   installedShareIds,
   resolveGameCover,
@@ -318,6 +320,14 @@ export function FriendsPage({
   const [copiedCode, setCopiedCode] = useState(false);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [selectedCol, setSelectedCol] = useState<FriendShareRef | null>(null);
+  const lastHomeSignalRef = useRef(homeSignal);
+  useEffect(() => {
+    if (homeSignal === lastHomeSignalRef.current) return;
+    lastHomeSignalRef.current = homeSignal;
+    setSelectedCol(null);
+    setSelectedPeerId(null);
+    scrollRef?.current?.scrollTo(0, 0);
+  }, [homeSignal, scrollRef]);
   const [friendsTab, setFriendsTab] = useState<"feed" | "friends">("feed");
   const [friendDetailTab, setFriendDetailTab] = useState<
     "feed" | "collections" | "friends"
@@ -581,6 +591,8 @@ export function FriendsPage({
         nexus_count: preview?.nexus_count ?? 0,
         thunderstore_count: preview?.thunderstore_count ?? 0,
         modio_count: preview?.modio_count ?? 0,
+        steam_count: preview?.steam_count ?? 0,
+        raftmodding_count: preview?.raftmodding_count ?? 0,
         share_id: col.share_hash,
       };
     });
@@ -1396,6 +1408,8 @@ export function FriendsPage({
             nexus_count: decodedPreview?.nexus_count ?? 0,
             thunderstore_count: decodedPreview?.thunderstore_count ?? 0,
             modio_count: decodedPreview?.modio_count ?? 0,
+            steam_count: decodedPreview?.steam_count ?? 0,
+            raftmodding_count: decodedPreview?.raftmodding_count ?? 0,
             updated_at: selectedCol.updated_at,
           }}
           managed={managed}
@@ -1564,7 +1578,7 @@ export function FriendsPage({
         </div>
       </div>
       {!selectedFriend && (
-        <div className="friends-tabs-row">
+        <div className="friends-tabs-row page-tabs-row">
           <Segment>
             <SegmentTab
               layoutId="friends-page-tabs"
@@ -1628,7 +1642,7 @@ export function FriendsPage({
               </div>
             );
           })()}
-          <div className="friends-tabs-row">
+          <div className="friends-tabs-row page-tabs-row">
           <Segment>
             <SegmentTab
               layoutId="friend-detail-tabs"

@@ -37,6 +37,8 @@ pub enum ModSource {
     Nexus,
     Thunderstore,
     Modio,
+    Steam,
+    Raftmodding,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +72,21 @@ pub struct StagedMod {
     pub modio_mod_id: Option<u64>,
     #[serde(default)]
     pub modio_file_id: Option<u64>,
+    /// Steam App ID for Steam Workshop mods.
+    #[serde(default)]
+    pub steam_app_id: Option<u32>,
+    /// Steam Workshop PublishedFileId.
+    #[serde(default)]
+    pub steam_published_file_id: Option<u64>,
+    /// Steam Workshop `time_updated` Unix timestamp at staging time (for update checks).
+    #[serde(default)]
+    pub steam_time_updated: Option<u64>,
+    /// RaftModding mod slug (e.g. `"itemspawner"`).
+    #[serde(default)]
+    pub raftmodding_mod_id: Option<String>,
+    /// RaftModding numeric version id at staging time.
+    #[serde(default)]
+    pub raftmodding_version_id: Option<u64>,
     /// Collections that include this mod as a member or recorded pack dependency.
     #[serde(default)]
     pub collection_ids: Vec<String>,
@@ -138,6 +155,11 @@ impl Default for StagedMod {
             modio_game_id: None,
             modio_mod_id: None,
             modio_file_id: None,
+            steam_app_id: None,
+            steam_published_file_id: None,
+            steam_time_updated: None,
+            raftmodding_mod_id: None,
+            raftmodding_version_id: None,
             collection_ids: Vec::new(),
             independent: true,
             depends_on: Vec::new(),
@@ -189,6 +211,7 @@ pub enum CollectionSource {
     #[default]
     Nexus,
     Thunderstore,
+    Steam,
     Emperor,
 }
 
@@ -232,6 +255,10 @@ pub struct InstalledCollection {
     pub version: Option<String>,
     #[serde(default)]
     pub profile_code: Option<String>,
+    #[serde(default)]
+    pub steam_app_id: Option<u32>,
+    #[serde(default)]
+    pub steam_collection_id: Option<u64>,
     #[serde(default)]
     pub mod_ids: Vec<String>,
     #[serde(default)]
@@ -535,6 +562,10 @@ pub struct StagedModUpdate {
     pub ts_version: Option<String>,
     #[serde(default)]
     pub modio_file_id: Option<u64>,
+    #[serde(default)]
+    pub steam_time_updated: Option<u64>,
+    #[serde(default)]
+    pub raftmodding_version_id: Option<u64>,
     /// File label to store on the replacement row.
     #[serde(default)]
     pub file_name: Option<String>,
@@ -1223,6 +1254,66 @@ pub fn find_all_modio_mods<'a>(
         .collect()
 }
 
+pub fn steam_identity_id(app_id: u32, published_file_id: u64) -> String {
+    format!("steam:{app_id}:{published_file_id}")
+}
+
+pub fn find_steam_mod<'a>(
+    order: &'a LoadOrder,
+    app_id: u32,
+    published_file_id: u64,
+) -> Option<&'a StagedMod> {
+    order.mods.iter().find(|m| {
+        m.source == ModSource::Steam
+            && m.steam_published_file_id == Some(published_file_id)
+            && (app_id == 0 || m.steam_app_id == Some(app_id))
+    })
+}
+
+pub fn find_all_steam_mods<'a>(
+    order: &'a LoadOrder,
+    app_id: u32,
+    published_file_id: u64,
+) -> Vec<&'a StagedMod> {
+    order
+        .mods
+        .iter()
+        .filter(|m| {
+            m.source == ModSource::Steam
+                && m.steam_published_file_id == Some(published_file_id)
+                && (app_id == 0 || m.steam_app_id == Some(app_id))
+        })
+        .collect()
+}
+
+pub fn raftmodding_identity_id(slug: &str) -> String {
+    format!("raftmodding:{}", slug.trim().to_ascii_lowercase())
+}
+
+pub fn find_raftmodding_mod<'a>(order: &'a LoadOrder, slug: &str) -> Option<&'a StagedMod> {
+    let want = slug.trim();
+    order.mods.iter().find(|m| {
+        m.source == ModSource::Raftmodding
+            && m.raftmodding_mod_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(want))
+    })
+}
+
+pub fn find_all_raftmodding_mods<'a>(order: &'a LoadOrder, slug: &str) -> Vec<&'a StagedMod> {
+    let want = slug.trim();
+    order
+        .mods
+        .iter()
+        .filter(|m| {
+            m.source == ModSource::Raftmodding
+                && m.raftmodding_mod_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(want))
+        })
+        .collect()
+}
+
 pub fn find_modio_file<'a>(
     order: &'a LoadOrder,
     modio_game_id: u32,
@@ -1333,6 +1424,21 @@ pub fn match_share_mod_entry<'a>(
                         .find(|m| m.enabled)
                 })
                 .or_else(|| find_modio_mod(order, gid, mid))
+        }
+        crate::share::ShareModSource::Steam => {
+            let app_id = entry.game_id.unwrap_or(0);
+            let pub_id = entry.mod_id.unwrap_or(0);
+            find_all_steam_mods(order, app_id, pub_id)
+                .into_iter()
+                .find(|m| m.enabled)
+                .or_else(|| find_steam_mod(order, app_id, pub_id))
+        }
+        crate::share::ShareModSource::Raftmodding => {
+            let slug = entry.name.as_deref().unwrap_or("");
+            find_all_raftmodding_mods(order, slug)
+                .into_iter()
+                .find(|m| m.enabled)
+                .or_else(|| find_raftmodding_mod(order, slug))
         }
     }
 }
@@ -1976,6 +2082,12 @@ pub struct CollectionModIssue {
     pub modio_game_id: Option<u32>,
     pub modio_mod_id: Option<u64>,
     pub modio_file_id: Option<u64>,
+    #[serde(default)]
+    pub steam_app_id: Option<u32>,
+    #[serde(default)]
+    pub steam_published_file_id: Option<u64>,
+    #[serde(default)]
+    pub raftmodding_mod_id: Option<String>,
     pub version: Option<String>,
     pub file_name: Option<String>,
 }
@@ -2002,6 +2114,14 @@ pub fn staged_mod_can_retry(staged: &StagedMod) -> bool {
             staged.modio_game_id.is_some_and(|id| id > 0)
                 && staged.modio_mod_id.is_some_and(|id| id > 0)
         }
+        ModSource::Steam => {
+            staged.steam_app_id.is_some_and(|id| id > 0)
+                && staged.steam_published_file_id.is_some_and(|id| id > 0)
+        }
+        ModSource::Raftmodding => staged
+            .raftmodding_mod_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
     }
 }
 
@@ -2020,6 +2140,9 @@ pub fn issue_from_staged(staged: &StagedMod, issue: CollectionModIssueKind) -> C
         modio_game_id: staged.modio_game_id,
         modio_mod_id: staged.modio_mod_id,
         modio_file_id: staged.modio_file_id,
+        steam_app_id: staged.steam_app_id,
+        steam_published_file_id: staged.steam_published_file_id,
+        raftmodding_mod_id: staged.raftmodding_mod_id.clone(),
         version: staged.version.clone(),
         file_name: staged.file_name.clone(),
     }
@@ -2068,6 +2191,7 @@ pub fn check_collection_local_integrity(
                 name: mod_id.clone(),
                 source: match collection.source {
                     CollectionSource::Thunderstore => ModSource::Thunderstore,
+                    CollectionSource::Steam => ModSource::Steam,
                     _ => ModSource::Nexus,
                 },
                 issue: CollectionModIssueKind::MissingFromLoadOrder,
@@ -2080,6 +2204,9 @@ pub fn check_collection_local_integrity(
                 modio_game_id: None,
                 modio_mod_id: None,
                 modio_file_id: None,
+                steam_app_id: None,
+                steam_published_file_id: None,
+                raftmodding_mod_id: None,
                 version: None,
                 file_name: None,
             });
@@ -2231,6 +2358,172 @@ pub fn find_plugin_tool_mod(paths: &Paths, game_id: &str, tool_id: &str) -> Opti
     })
 }
 
+/// Find an enabled, file-backed staged mod tagged for `tool_id` (i.e. staged from an
+/// archive/download rather than an empty on-disk tracker row).
+pub fn find_staged_file_backed_plugin_tool(
+    paths: &Paths,
+    game_id: &str,
+    tool_id: &str,
+) -> Option<StagedMod> {
+    if game_id.is_empty() {
+        return None;
+    }
+    let target_id = plugin_tool_mod_id(tool_id);
+    let order = load_loadorder(paths, game_id).ok()?;
+    order.mods.into_iter().find(|m| {
+        m.enabled
+            && !m.staging_path.trim().is_empty()
+            && (m.plugin_tool_id.as_deref() == Some(tool_id) || m.id == target_id)
+    })
+}
+
+/// Tag an existing staged mod in `loadorder.json` with `plugin_tool_id` so it is
+/// grouped under the Tools section without altering its files or metadata.
+pub fn tag_staged_mod_as_plugin_tool(
+    paths: &Paths,
+    game_id: &str,
+    mod_id: &str,
+    tool_id: &str,
+) -> Result<bool> {
+    if game_id.is_empty() {
+        return Ok(false);
+    }
+    mutate_load_order(paths, game_id, |order| {
+        let Some(row) = order.mods.iter_mut().find(|m| m.id == mod_id) else {
+            return Ok(false);
+        };
+        if row.plugin_tool_id.as_deref() == Some(tool_id) {
+            return Ok(false);
+        }
+        row.plugin_tool_id = Some(tool_id.to_string());
+        Ok(true)
+    })
+}
+
+/// Synchronize a lightweight tracker row (`staging_path: ""`) in `loadorder.json` for a
+/// plugin tool that is installed directly on disk or globally (e.g. `me3`, BepInEx, SMAPI).
+///
+/// - If a file-backed staged mod already exists for `tool_id`, it is left untouched.
+/// - If `installed_on_disk` is true, creates or updates the tracker row.
+/// - If `installed_on_disk` is false, removes any stale tracker row.
+pub fn sync_installed_plugin_tool_tracker(
+    paths: &Paths,
+    game_id: &str,
+    tool_id: &str,
+    name: &str,
+    domain: &str,
+    version: Option<String>,
+    installed_on_disk: bool,
+) -> Result<bool> {
+    if game_id.is_empty() {
+        return Ok(false);
+    }
+    crate::config::ensure_game_dirs(paths, game_id)?;
+    let target_id = plugin_tool_mod_id(tool_id);
+    mutate_load_order(paths, game_id, |order| {
+        let has_file_backed = order.mods.iter().any(|m| {
+            !m.staging_path.trim().is_empty()
+                && (m.plugin_tool_id.as_deref() == Some(tool_id) || m.id == target_id)
+        });
+        if has_file_backed {
+            // Remove any duplicate empty tracker row if a file-backed staged mod exists.
+            let before = order.mods.len();
+            order.mods.retain(|m| {
+                !(m.staging_path.trim().is_empty()
+                    && (m.plugin_tool_id.as_deref() == Some(tool_id) || m.id == target_id))
+            });
+            return Ok(order.mods.len() != before);
+        }
+
+        if installed_on_disk {
+            if let Some(existing) = order.mods.iter_mut().find(|m| {
+                m.staging_path.trim().is_empty()
+                    && (m.plugin_tool_id.as_deref() == Some(tool_id) || m.id == target_id)
+            }) {
+                let mut changed = false;
+                if existing.name != name {
+                    existing.name = name.to_string();
+                    changed = true;
+                }
+                if version.is_some() && existing.version != version {
+                    existing.version = version;
+                    changed = true;
+                }
+                if existing.plugin_tool_id.as_deref() != Some(tool_id) {
+                    existing.plugin_tool_id = Some(tool_id.to_string());
+                    changed = true;
+                }
+                if !existing.enabled {
+                    existing.enabled = true;
+                    changed = true;
+                }
+                return Ok(changed);
+            }
+            let next_order = order.mods.iter().map(|m| m.order).max().unwrap_or(0) + 1;
+            order.mods.push(StagedMod {
+                id: target_id,
+                name: name.to_string(),
+                source: ModSource::Nexus,
+                nexus_mod_id: 0,
+                nexus_file_id: 0,
+                version,
+                domain: domain.to_string(),
+                staging_path: String::new(),
+                enabled: true,
+                order: next_order,
+                plugin_tool_id: Some(tool_id.to_string()),
+                ..Default::default()
+            });
+            Ok(true)
+        } else {
+            let before = order.mods.len();
+            order.mods.retain(|m| {
+                !(m.staging_path.trim().is_empty()
+                    && (m.plugin_tool_id.as_deref() == Some(tool_id) || m.id == target_id))
+            });
+            Ok(order.mods.len() != before)
+        }
+    })
+}
+
+/// Remove any staged or tracker mod row matching `tool_id` (and its staging directory
+/// if file-backed) when a plugin tool is uninstalled.
+pub fn remove_plugin_tool_mod(paths: &Paths, game_id: &str, tool_id: &str) -> Result<bool> {
+    if game_id.is_empty() {
+        return Ok(false);
+    }
+    let target_id = plugin_tool_mod_id(tool_id);
+    let removed_paths: Vec<String> = mutate_load_order(paths, game_id, |order| {
+        let mut staging_dirs = Vec::new();
+        let before = order.mods.len();
+        order.mods.retain(|m| {
+            let is_match = m.plugin_tool_id.as_deref() == Some(tool_id) || m.id == target_id;
+            if is_match && !m.staging_path.trim().is_empty() {
+                staging_dirs.push(m.staging_path.clone());
+            }
+            !is_match
+        });
+        if order.mods.len() != before {
+            for (idx, m) in order.mods.iter_mut().enumerate() {
+                m.order = (idx + 1) as u32;
+            }
+            Ok(Some(staging_dirs))
+        } else {
+            Ok(None)
+        }
+    })?
+    .unwrap_or_default();
+
+    let had_any = !removed_paths.is_empty();
+    for dir in removed_paths {
+        let path = Path::new(&dir);
+        if path.exists() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    Ok(had_any)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn stage_plugin_tool_mod(
     paths: &Paths,
@@ -2313,7 +2606,7 @@ pub fn stage_plugin_tool_mod(
 
 /// Mod payloads that are single files rather than archives (e.g. Sims `.package`
 /// downloads). These are copied into staging as-is.
-pub const LOOSE_MOD_EXTENSIONS: &[&str] = &["package", "ts4script", "dbc", "sims3pack"];
+pub const LOOSE_MOD_EXTENSIONS: &[&str] = &["package", "ts4script", "dbc", "sims3pack", "rmod", "cs"];
 
 pub fn is_loose_mod_file(path: &Path) -> bool {
     path.extension()
@@ -2777,6 +3070,7 @@ fn stage_filled_mod(
                 })
                 .unwrap_or(0),
             plugin_tool_id: None,
+            ..Default::default()
         };
         finish_replacement(paths, game_id, order, &removed, staged)
     });
@@ -3338,6 +3632,7 @@ pub fn stage_thunderstore_mod_with_mode(
             supported_game_versions: None,
             version_support_generation: 0,
             plugin_tool_id: None,
+            ..Default::default()
         };
         finish_replacement(paths, game_id, order, &removed, staged)
     });
@@ -3476,6 +3771,11 @@ pub fn stage_modio_mod_with_mode(
             modio_game_id: Some(modio_game_id),
             modio_mod_id: Some(modio_mod_id),
             modio_file_id: Some(modio_file_id),
+            steam_app_id: None,
+            steam_published_file_id: None,
+            steam_time_updated: None,
+            raftmodding_mod_id: None,
+            raftmodding_version_id: None,
             collection_ids: provenance.collection_ids,
             independent: provenance.independent,
             depends_on: provenance.depends_on,
@@ -3488,6 +3788,247 @@ pub fn stage_modio_mod_with_mode(
             supported_game_versions: None,
             version_support_generation: 0,
             plugin_tool_id: None,
+            ..Default::default()
+        };
+        finish_replacement(paths, game_id, order, &removed, staged)
+    });
+    if committed.is_err() {
+        let _ = fs::remove_dir_all(&temp);
+    }
+    committed
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_steam_workshop_dir(
+    paths: &Paths,
+    game_id: &str,
+    steam_app_id: u32,
+    published_file_id: u64,
+    time_updated: Option<u64>,
+    name: &str,
+    version: Option<String>,
+    picture_url: Option<String>,
+    source_dir: &Path,
+) -> Result<StagedMod> {
+    stage_steam_workshop_inner(
+        paths,
+        game_id,
+        steam_app_id,
+        published_file_id,
+        time_updated,
+        name,
+        version,
+        picture_url,
+        SteamStageSource::Dir(source_dir),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_steam_workshop_archive(
+    paths: &Paths,
+    game_id: &str,
+    steam_app_id: u32,
+    published_file_id: u64,
+    time_updated: Option<u64>,
+    name: &str,
+    version: Option<String>,
+    picture_url: Option<String>,
+    archive: &Path,
+) -> Result<StagedMod> {
+    stage_steam_workshop_inner(
+        paths,
+        game_id,
+        steam_app_id,
+        published_file_id,
+        time_updated,
+        name,
+        version,
+        picture_url,
+        SteamStageSource::Archive(archive),
+    )
+}
+
+enum SteamStageSource<'a> {
+    Dir(&'a Path),
+    Archive(&'a Path),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_steam_workshop_inner(
+    paths: &Paths,
+    game_id: &str,
+    steam_app_id: u32,
+    published_file_id: u64,
+    time_updated: Option<u64>,
+    name: &str,
+    version: Option<String>,
+    picture_url: Option<String>,
+    source: SteamStageSource<'_>,
+) -> Result<StagedMod> {
+    crate::config::ensure_game_dirs(paths, game_id)?;
+    let safe = sanitize_filename::sanitize(name);
+    let staging = paths
+        .mods_dir(game_id)
+        .join(format!("{safe}_steam_{steam_app_id}_{published_file_id}"));
+    let temp = temp_extract_dir(&staging);
+    let prep_res = match source {
+        SteamStageSource::Dir(dir) => copy_dir_all(dir, &temp),
+        SteamStageSource::Archive(archive) => extract_archive(archive, &temp),
+    };
+    if let Err(e) = prep_res {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(e);
+    }
+
+    let id = steam_identity_id(steam_app_id, published_file_id);
+    let committed = mutate_load_order(paths, game_id, |order| {
+        swap_extracted_dir(&temp, &staging)?;
+        let mut removed = take_rows(order, |m| m.id == id);
+        removed.extend(take_rows(order, |m| {
+            m.source == ModSource::Steam
+                && m.steam_published_file_id == Some(published_file_id)
+                && (steam_app_id == 0 || m.steam_app_id == Some(steam_app_id))
+        }));
+        let same_version = removed.first().is_some_and(|old| {
+            time_updated.is_some() && old.steam_time_updated == time_updated
+        });
+        let old_fomod_module = (!same_version)
+            .then(|| {
+                removed.first().and_then(|old| {
+                    (Path::new(&old.staging_path) != staging.as_path())
+                        .then(|| {
+                            fomod::load_module_in_staging(Path::new(&old.staging_path))
+                                .ok()
+                                .flatten()
+                        })
+                        .flatten()
+                })
+            })
+            .flatten();
+        let provenance = provenance_from_removed(
+            removed.first().cloned(),
+            old_fomod_module.as_ref(),
+            &staging,
+            same_version,
+        );
+        let next_order = provenance
+            .order
+            .unwrap_or_else(|| order.mods.iter().map(|m| m.order).max().unwrap_or(0) + 1);
+        let resolved_version = version.or_else(|| {
+            time_updated.and_then(crate::steam_workshop::format_timestamp_version)
+        });
+        let staged = StagedMod {
+            id: id.clone(),
+            name: name.to_string(),
+            source: ModSource::Steam,
+            nexus_mod_id: 0,
+            nexus_file_id: 0,
+            version: resolved_version,
+            domain: format!("steam:{steam_app_id}"),
+            staging_path: staging.to_string_lossy().to_string(),
+            enabled: provenance.enabled,
+            order: next_order,
+            ts_namespace: None,
+            ts_name: None,
+            ts_package_uuid: None,
+            modio_game_id: None,
+            modio_mod_id: None,
+            modio_file_id: None,
+            steam_app_id: Some(steam_app_id),
+            steam_published_file_id: Some(published_file_id),
+            steam_time_updated: time_updated,
+            raftmodding_mod_id: None,
+            raftmodding_version_id: None,
+            collection_ids: provenance.collection_ids,
+            independent: provenance.independent,
+            depends_on: provenance.depends_on,
+            staged_file_count: Some(count_staged_files(&staging)),
+            option_selection: provenance.option_selection,
+            fomod_selection: provenance.fomod_selection,
+            fomod_pending: provenance.fomod_pending,
+            file_name: None,
+            picture_url: resolve_picture_url(picture_url, &removed),
+            supported_game_versions: None,
+            version_support_generation: 0,
+            plugin_tool_id: None,
+            ..Default::default()
+        };
+        finish_replacement(paths, game_id, order, &removed, staged)
+    });
+    if committed.is_err() {
+        let _ = fs::remove_dir_all(&temp);
+    }
+    committed
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_raftmodding_mod(
+    paths: &Paths,
+    game_id: &str,
+    mod_slug: &str,
+    version_id: u64,
+    name: &str,
+    version: Option<String>,
+    file_name: Option<String>,
+    picture_url: Option<String>,
+    archive: &Path,
+) -> Result<StagedMod> {
+    crate::config::ensure_game_dirs(paths, game_id)?;
+    let safe_slug = sanitize_filename::sanitize(mod_slug);
+    let safe_name = sanitize_filename::sanitize(name);
+    let dir_prefix = if safe_name.is_empty() { &safe_slug } else { &safe_name };
+    let staging = paths
+        .mods_dir(game_id)
+        .join(format!("{dir_prefix}_rm_{safe_slug}_{version_id}"));
+    let temp = temp_extract_dir(&staging);
+    if let Err(e) = extract_archive(archive, &temp) {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(e);
+    }
+
+    let id = raftmodding_identity_id(mod_slug);
+    let committed = mutate_load_order(paths, game_id, |order| {
+        swap_extracted_dir(&temp, &staging)?;
+        let mut removed = take_rows(order, |m| m.id == id);
+        removed.extend(take_rows(order, |m| {
+            m.source == ModSource::Raftmodding
+                && m.raftmodding_mod_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(mod_slug))
+        }));
+        let same_version = removed
+            .first()
+            .is_some_and(|old| old.raftmodding_version_id == Some(version_id));
+        let provenance = provenance_from_removed(
+            removed.first().cloned(),
+            None,
+            &staging,
+            same_version,
+        );
+        let next_order = provenance
+            .order
+            .unwrap_or_else(|| order.mods.iter().map(|m| m.order).max().unwrap_or(0) + 1);
+        let staged = StagedMod {
+            id: id.clone(),
+            name: name.to_string(),
+            source: ModSource::Raftmodding,
+            version: version.clone(),
+            domain: "raftmodding".to_string(),
+            staging_path: staging.to_string_lossy().to_string(),
+            enabled: provenance.enabled,
+            order: next_order,
+            raftmodding_mod_id: Some(mod_slug.to_string()),
+            raftmodding_version_id: Some(version_id),
+            collection_ids: provenance.collection_ids,
+            independent: provenance.independent,
+            depends_on: provenance.depends_on,
+            staged_file_count: Some(count_staged_files(&staging)),
+            option_selection: provenance.option_selection,
+            fomod_selection: provenance.fomod_selection,
+            fomod_pending: provenance.fomod_pending,
+            file_name,
+            picture_url: resolve_picture_url(picture_url, &removed),
+            ..Default::default()
         };
         finish_replacement(paths, game_id, order, &removed, staged)
     });
@@ -4123,6 +4664,11 @@ pub fn deploy(
     let mut enabled_mod_folders = Vec::new();
 
     for staged in &enabled {
+        // Lightweight tracker rows for on-disk / global plugin tools (e.g. me3, BepInEx)
+        // have an empty staging_path; their files are managed directly by the plugin tool.
+        if staged.plugin_tool_id.is_some() && staged.staging_path.trim().is_empty() {
+            continue;
+        }
         let staging = PathBuf::from(&staged.staging_path);
         if !staging.exists() {
             let msg = format!("Missing staging for {}: {}", staged.name, staging.display());

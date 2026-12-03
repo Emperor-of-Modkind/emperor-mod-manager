@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import { faCheck, faMobileScreenButton, faRotateRight } from "@fortawesome/free-solid-svg-icons";
+import {
+  faCheck,
+  faMobileScreenButton,
+  faQrcode,
+  faRotateRight,
+} from "@fortawesome/free-solid-svg-icons";
 import { Modal } from "./Modal";
 import { api } from "./api";
+import { buildMobilePairingUri, buildQrSvgData } from "./pairingQr";
 import type { MobilePairingSession, PairedDevice } from "./types";
 
 type PairMobileModalProps = {
@@ -97,6 +103,16 @@ export function PairMobileModal({ onClose, onPaired }: PairMobileModalProps) {
 
   const expired = !pairedDevice && session !== null && remainingSecs <= 0;
 
+  const qrData = useMemo(() => {
+    if (!session) return null;
+    try {
+      const uri = buildMobilePairingUri(session);
+      return buildQrSvgData(uri);
+    } catch {
+      return null;
+    }
+  }, [session]);
+
   return (
     <Modal
       title="Pair Mobile Device"
@@ -146,27 +162,55 @@ export function PairMobileModal({ onClose, onPaired }: PairMobileModalProps) {
         <div className="pair-mobile-body">
           <p className="pair-mobile-steps">
             Open <strong>Emperor Mod Manager</strong> on your Android device on the same
-            Wi-Fi network, select <strong>{session.host_name}</strong>, and enter this
-            code:
+            Wi-Fi network and scan this QR code, or select{" "}
+            <strong>{session.host_name}</strong> and enter the code:
           </p>
 
-          <div
-            className={`pair-mobile-code${expired ? " expired" : ""}`}
-            aria-label={`Pairing code ${session.code.replace("-", " ")}`}
-          >
-            {session.code}
-          </div>
-
-          <div className="pair-mobile-meta">
-            <span className="pair-mobile-timer">
-              <FontAwesomeIcon icon={faMobileScreenButton} />{" "}
-              {expired
-                ? "Code expired — generate a new code"
-                : `Expires in ${formatCountdown(remainingSecs)}`}
-            </span>
-            {session.lan_addrs.length > 0 && (
-              <span className="muted">LAN: {session.lan_addrs[0]}</span>
+          <div className="pair-mobile-qr-layout">
+            {qrData && (
+              <div
+                className={`pair-mobile-qr-frame${expired ? " expired" : ""}`}
+                role="img"
+                aria-label={`QR code for pairing with ${session.host_name}`}
+              >
+                <svg
+                  className="pair-mobile-qr-svg"
+                  viewBox={`0 0 ${qrData.size} ${qrData.size}`}
+                  shapeRendering="crispEdges"
+                  aria-hidden="true"
+                >
+                  <rect width={qrData.size} height={qrData.size} fill="#ffffff" />
+                  <path d={qrData.path} fill="#111111" />
+                </svg>
+                {expired && (
+                  <span className="pair-mobile-qr-expired-badge">Expired</span>
+                )}
+              </div>
             )}
+
+            <div className="pair-mobile-code-column">
+              <span className="pair-mobile-code-label">
+                <FontAwesomeIcon icon={faQrcode} /> Or enter 6-digit code
+              </span>
+              <div
+                className={`pair-mobile-code${expired ? " expired" : ""}`}
+                aria-label={`Pairing code ${session.code.replace("-", " ")}`}
+              >
+                {session.code}
+              </div>
+
+              <div className="pair-mobile-meta">
+                <span className="pair-mobile-timer">
+                  <FontAwesomeIcon icon={faMobileScreenButton} />{" "}
+                  {expired
+                    ? "Code expired — generate a new code"
+                    : `Expires in ${formatCountdown(remainingSecs)}`}
+                </span>
+                {session.lan_addrs.length > 0 && (
+                  <span className="muted">LAN: {session.lan_addrs[0]}</span>
+                )}
+              </div>
+            </div>
           </div>
 
           {attemptWarning && (

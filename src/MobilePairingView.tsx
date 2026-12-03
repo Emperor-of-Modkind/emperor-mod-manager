@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
   faDesktop,
+  faQrcode,
   faRotateRight,
   faWifi,
 } from "@fortawesome/free-solid-svg-icons";
 import { api } from "./api";
+import { parseMobilePairingUri, type ParsedMobilePairingQr } from "./pairingQr";
 import type { DiscoveredDesktop, MobileConnectionState } from "./types";
-import appLogo from "./assets/app-logo.png";
+import appLogo from "./assets/app-logo.svg";
 
 type MobilePairingViewProps = {
   onPaired: (state: MobileConnectionState) => void;
@@ -16,13 +19,17 @@ type MobilePairingViewProps = {
 export function MobilePairingView({ onPaired }: MobilePairingViewProps) {
   const [desktops, setDesktops] = useState<DiscoveredDesktop[]>([]);
   const [scanning, setScanning] = useState<boolean>(false);
+  const [qrScanning, setQrScanning] = useState<boolean>(false);
   const [selected, setSelected] = useState<DiscoveredDesktop | null>(null);
   const [manualMode, setManualMode] = useState<boolean>(false);
   const [manualEndpointId, setManualEndpointId] = useState<string>("");
   const [manualLanAddr, setManualLanAddr] = useState<string>("");
   const [code, setCode] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [pairingTargetName, setPairingTargetName] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const submittingRef = useRef<boolean>(false);
+  const lastDeepLinkRef = useRef<string | null>(null);
 
   const scan = useCallback(async () => {
     setScanning(true);
@@ -43,6 +50,123 @@ export function MobilePairingView({ onPaired }: MobilePairingViewProps) {
   useEffect(() => {
     void scan();
   }, [scan]);
+
+  const executePair = useCallback(
+    async (args: {
+      desktopEndpointId: string;
+      lanAddrs: string[];
+      code: string;
+      hostName?: string | null;
+      fallbackToManualOnError?: boolean;
+    }) => {
+      if (submittingRef.current) return;
+      submittingRef.current = true;
+      setSubmitting(true);
+      setPairingTargetName(args.hostName ?? null);
+      setError(null);
+      try {
+        const state = await api.pairWithDesktop({
+          desktopEndpointId: args.desktopEndpointId,
+          lanAddrs: args.lanAddrs,
+          code: args.code,
+          deviceName: "Android Companion",
+          deviceModel: navigator.userAgent.includes("Android")
+            ? "Android"
+            : "Mobile",
+        });
+        onPaired(state);
+      } catch (err) {
+        if (args.fallbackToManualOnError) {
+          setManualMode(true);
+          setManualEndpointId(args.desktopEndpointId);
+          setManualLanAddr(args.lanAddrs[0] ?? "");
+          setCode(
+            args.code.length === 6
+              ? `${args.code.slice(0, 3)}-${args.code.slice(3)}`
+              : args.code,
+          );
+        }
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+        setPairingTargetName(null);
+      }
+    },
+    [onPaired],
+  );
+
+  const handleParsedQr = useCallback(
+    async (parsed: ParsedMobilePairingQr) => {
+      await executePair({
+        desktopEndpointId: parsed.desktopEndpointId,
+        lanAddrs: parsed.lanAddrs,
+        code: parsed.code,
+        hostName: parsed.hostName,
+        fallbackToManualOnError: true,
+      });
+    },
+    [executePair],
+  );
+
+  const handleScanQr = useCallback(async () => {
+    if (qrScanning || submittingRef.current) return;
+    setQrScanning(true);
+    setError(null);
+    try {
+      const raw = await api.scanPairingQr();
+      if (!raw) {
+        return;
+      }
+      const parsed = parseMobilePairingUri(raw);
+      if (!parsed) {
+        setError(
+          "That QR code is not an Emperor Mod Manager pairing code. Open Settings → Mobile Companion → Pair Mobile Device on your PC.",
+        );
+        return;
+      }
+      await handleParsedQr(parsed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQrScanning(false);
+    }
+  }, [qrScanning, handleParsedQr]);
+
+  // Auto-pair if launched or resumed via Android system camera scanning `emperor://pair?...`
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const handleUrls = (urls: string[] | null | undefined) => {
+      if (!active || !urls || urls.length === 0) return;
+      for (const rawUrl of urls) {
+        if (lastDeepLinkRef.current === rawUrl) continue;
+        const parsed = parseMobilePairingUri(rawUrl);
+        if (parsed) {
+          lastDeepLinkRef.current = rawUrl;
+          void handleParsedQr(parsed);
+          return;
+        }
+      }
+    };
+
+    getCurrent()
+      .then((urls) => handleUrls(urls))
+      .catch(() => {});
+
+    onOpenUrl((urls) => handleUrls(urls))
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [handleParsedQr]);
 
   async function submitPair(e: React.FormEvent) {
     e.preventDefault();
@@ -66,22 +190,24 @@ export function MobilePairingView({ onPaired }: MobilePairingViewProps) {
       return;
     }
 
-    setSubmitting(true);
-    setError(null);
-    try {
-      const state = await api.pairWithDesktop({
-        desktopEndpointId: endpointId,
-        lanAddrs,
-        code: digits,
-        deviceName: "Android Companion",
-        deviceModel: navigator.userAgent.includes("Android") ? "Android" : "Mobile",
-      });
-      onPaired(state);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
+    await executePair({
+      desktopEndpointId: endpointId,
+      lanAddrs,
+      code: digits,
+      hostName: manualMode ? null : selected?.host_name ?? null,
+    });
+  }
+
+  function handleEndpointInputChange(value: string) {
+    const parsed = parseMobilePairingUri(value);
+    if (parsed) {
+      setManualEndpointId(parsed.desktopEndpointId);
+      setManualLanAddr(parsed.lanAddrs[0] ?? "");
+      setCode(`${parsed.code.slice(0, 3)}-${parsed.code.slice(3)}`);
+      setError(null);
+      return;
     }
+    setManualEndpointId(value);
   }
 
   return (
@@ -100,8 +226,26 @@ export function MobilePairingView({ onPaired }: MobilePairingViewProps) {
           <h2>Pair with Desktop</h2>
           <p className="muted">
             On your PC, open <strong>Settings → Mobile Companion → Pair Mobile Device</strong>{" "}
-            to display a 6-digit pairing code.
+            and scan the QR code or enter the 6-digit code.
           </p>
+        </div>
+
+        <button
+          type="button"
+          className="primary mobile-scan-qr-btn"
+          onClick={() => void handleScanQr()}
+          disabled={qrScanning || submitting}
+        >
+          <FontAwesomeIcon icon={faQrcode} />{" "}
+          {qrScanning
+            ? "Opening Camera…"
+            : submitting && pairingTargetName
+              ? `Pairing with ${pairingTargetName}…`
+              : "Scan QR Code"}
+        </button>
+
+        <div className="mobile-pairing-divider" aria-hidden="true">
+          <span>or pair on Wi-Fi</span>
         </div>
 
         {!manualMode && (
@@ -165,8 +309,8 @@ export function MobilePairingView({ onPaired }: MobilePairingViewProps) {
                 <input
                   type="text"
                   value={manualEndpointId}
-                  onChange={(e) => setManualEndpointId(e.target.value)}
-                  placeholder="Paste desktop endpoint ID"
+                  onChange={(e) => handleEndpointInputChange(e.target.value)}
+                  placeholder="Paste endpoint ID or emperor://pair link"
                 />
               </label>
               <label>
@@ -206,7 +350,11 @@ export function MobilePairingView({ onPaired }: MobilePairingViewProps) {
             className="primary mobile-pair-submit"
             disabled={submitting || (!manualMode && !selected)}
           >
-            {submitting ? "Pairing & Syncing…" : "Pair Device"}
+            {submitting
+              ? pairingTargetName
+                ? `Pairing with ${pairingTargetName}…`
+                : "Pairing & Syncing…"
+              : "Pair Device"}
           </button>
         </form>
       </div>

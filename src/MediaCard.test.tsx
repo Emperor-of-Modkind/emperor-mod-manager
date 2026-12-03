@@ -191,3 +191,59 @@ describe("MediaCard glow portal", () => {
     await view.unmount();
   });
 });
+
+describe("MediaCard hoverLabel and coverTopRight", () => {
+  it("renders hoverLabel and isolates coverTopRight clicks and key presses from card onClick", async () => {
+    const onCardClick = vi.fn();
+    const onUnmanage = vi.fn();
+    const view = await render(
+      <MediaCard
+        plain
+        title="Skyrim Special Edition"
+        imageSrc={null}
+        hoverLabel="Activate"
+        coverTopRight={
+          <button
+            type="button"
+            className="media-cover-dismiss"
+            aria-label="Unmanage Skyrim Special Edition"
+            onClick={onUnmanage}
+          >
+            ×
+          </button>
+        }
+        onClick={onCardClick}
+      />,
+    );
+
+    const hoverLabel = view.host.querySelector<HTMLElement>(".media-cover-label.media-cover-hover");
+    expect(hoverLabel).not.toBeNull();
+    expect(hoverLabel!.textContent).toBe("Activate");
+
+    const topRight = view.host.querySelector<HTMLElement>(".media-cover-top-right");
+    expect(topRight).not.toBeNull();
+
+    const dismissBtn = topRight!.querySelector<HTMLButtonElement>("button.media-cover-dismiss")!;
+    expect(dismissBtn).not.toBeNull();
+
+    await act(async () => {
+      dismissBtn.click();
+    });
+    expect(onUnmanage).toHaveBeenCalledTimes(1);
+    expect(onCardClick).not.toHaveBeenCalled();
+
+    await act(async () => {
+      dismissBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      dismissBtn.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    });
+    expect(onCardClick).not.toHaveBeenCalled();
+
+    const card = view.host.querySelector<HTMLElement>("article.media-card")!;
+    await act(async () => {
+      card.click();
+    });
+    expect(onCardClick).toHaveBeenCalledTimes(1);
+
+    await view.unmount();
+  });
+});

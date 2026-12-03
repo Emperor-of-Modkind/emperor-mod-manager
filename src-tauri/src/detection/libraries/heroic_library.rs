@@ -1,20 +1,85 @@
 //! Full Heroic Games Launcher library discovery (Epic / Legendary, GOG, Amazon / Nile)
 //! from Heroic's local `store_cache/*.json` files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
+use sysinfo::Disks;
 
 use crate::detection::heroic_art::{HeroicResolver, HeroicStore};
-use crate::launcher_install::find_heroic_cli_binary;
+use crate::detection::libraries::steam_library::free_space_for_path;
+use crate::launcher_install::{find_heroic_cli_binary, heroic_default_install_dir};
 use crate::tools::heroic_launch::heroic_config_dirs;
 
 use super::{
     finish_library_game, LibraryDlcOption, LibraryGame, LibraryGameMeta, LibrarySection,
     LibrarySource,
 };
+
+#[derive(Debug, Default)]
+struct HeroicUserFlags {
+    favorites: HashSet<String>,
+    hidden: HashSet<String>,
+    categories: HashMap<String, Vec<String>>,
+}
+
+fn load_heroic_user_flags(config_dir: &Path) -> HeroicUserFlags {
+    let mut flags = HeroicUserFlags::default();
+    for rel in ["store/config.json", "config.json"] {
+        let path = config_dir.join(rel);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(games) = val.get("games") {
+            if let Some(favs) = games.get("favourites").and_then(Value::as_array) {
+                for item in favs {
+                    if let Some(id) = json_str(item, &["appName", "app_name"]) {
+                        flags.favorites.insert(id);
+                    }
+                }
+            }
+            if let Some(hidden) = games.get("hidden").and_then(Value::as_array) {
+                for item in hidden {
+                    if let Some(id) = json_str(item, &["appName", "app_name"]) {
+                        flags.hidden.insert(id);
+                    }
+                }
+            }
+            if let Some(cats) = games.get("customCategories").and_then(Value::as_object) {
+                for (cat_name, entries) in cats {
+                    let cat = cat_name.trim();
+                    if cat.is_empty() {
+                        continue;
+                    }
+                    if let Some(arr) = entries.as_array() {
+                        for entry in arr {
+                            if let Some(raw_key) = entry.as_str() {
+                                // Heroic stores customCategories entries as "{appName}_{runner}" or "{appName}"
+                                let app_id = raw_key
+                                    .rsplit_once('_')
+                                    .map(|(a, _)| a)
+                                    .unwrap_or(raw_key)
+                                    .trim();
+                                if !app_id.is_empty() {
+                                    let list = flags.categories.entry(app_id.to_string()).or_default();
+                                    if !list.iter().any(|c| c == cat) {
+                                        list.push(cat.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flags
+}
 
 pub fn scan_heroic_libraries() -> Vec<LibrarySection> {
     let dirs = heroic_config_dirs();
@@ -75,7 +140,7 @@ pub fn scan_heroic_libraries() -> Vec<LibrarySection> {
 }
 
 pub fn scan_store_in_dir(
-    _config_dir: &Path,
+    config_dir: &Path,
     resolver: &mut HeroicResolver,
     source: LibrarySource,
     store: HeroicStore,
@@ -91,6 +156,7 @@ pub fn scan_store_in_dir(
     }
 
     let installed_ids = load_installed_ids(installed_path);
+    let user_flags = load_heroic_user_flags(config_dir);
     let cli_bin = match runner {
         "legendary" => "legendary",
         "gog" => "gogdl",
@@ -137,6 +203,19 @@ pub fn scan_store_in_dir(
         let dlcs = parse_dlcs(&item);
         let languages = parse_languages(&item);
         let install_size_bytes = parse_size_bytes(&item);
+        let developer = json_str(&item, &["developer"]);
+        let description = parse_description(&item);
+        let genres = parse_genres(&item);
+        let release_year = parse_release_year(&item);
+        let store_url = item
+            .get("extra")
+            .and_then(|e| json_str(e, &["storeUrl", "store_url"]))
+            .or_else(|| json_str(&item, &["store_url", "storeUrl"]))
+            .filter(|u| u.starts_with("http"));
+        let mut features = Vec::new();
+        if item.get("cloud_save_enabled").and_then(Value::as_bool) == Some(true) {
+            features.push("cloud_saves".to_string());
+        }
 
         let metadata = LibraryGameMeta {
             heroic_runner: Some(runner.to_string()),
@@ -145,9 +224,9 @@ pub fn scan_store_in_dir(
             ..LibraryGameMeta::default()
         };
 
-        games.push(finish_library_game(
+        let mut game = finish_library_game(
             source,
-            app_name,
+            app_name.clone(),
             title,
             art.cover_path,
             fallback_url,
@@ -155,12 +234,29 @@ pub fn scan_store_in_dir(
             platforms,
             can_cli_install,
             metadata,
-        ));
+        );
+        game.developer = developer;
+        game.description = description;
+        game.genres = genres;
+        game.release_year = release_year;
+        game.features = features;
+        game.store_url = store_url;
+        game.is_favorite = user_flags.favorites.contains(&app_name);
+        game.is_hidden = user_flags.hidden.contains(&app_name);
+        if let Some(cats) = user_flags.categories.get(&app_name) {
+            game.collections = cats.clone();
+        }
+        games.push(game);
     }
 
     if total_owned == 0 {
         return None;
     }
+
+    let disks = Disks::new_with_refreshed_list();
+    let free_disk_bytes = heroic_default_install_dir()
+        .as_deref()
+        .and_then(|p| free_space_for_path(Path::new(p), &disks));
 
     Some(LibrarySection {
         source,
@@ -168,6 +264,7 @@ pub fn scan_store_in_dir(
         total_owned,
         games,
         warning: None,
+        free_disk_bytes,
     })
 }
 
@@ -277,6 +374,53 @@ fn parse_size_bytes(item: &Value) -> Option<u64> {
         }
     }
     None
+}
+
+fn parse_description(item: &Value) -> Option<String> {
+    item.get("extra")
+        .and_then(|e| e.get("about"))
+        .and_then(|a| json_str(a, &["shortDescription", "description"]))
+        .or_else(|| json_str(item, &["description"]))
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > 400 {
+                let truncated: String = trimmed.chars().take(397).collect();
+                format!("{truncated}…")
+            } else {
+                trimmed.to_string()
+            }
+        })
+}
+
+fn parse_genres(item: &Value) -> Vec<String> {
+    let Some(arr) = item
+        .get("extra")
+        .and_then(|e| e.get("genres"))
+        .or_else(|| item.get("genres"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_release_year(item: &Value) -> Option<u16> {
+    let raw = item
+        .get("extra")
+        .and_then(|e| json_str(e, &["releaseDate", "release_date"]))
+        .or_else(|| json_str(item, &["release_date", "releaseDate"]))?;
+    let year_str = raw.get(..4)?;
+    let year = year_str.parse::<u16>().ok()?;
+    if (1970..=2100).contains(&year) {
+        Some(year)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

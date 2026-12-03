@@ -18,8 +18,10 @@ use serde::Serialize;
 
 use crate::modio_api::{ModioClient, ModioModHit};
 use crate::nexus::{BrowseSearchOpts, ModSearchHit, NexusClient};
+use crate::raftmodding::{self, RaftModdingClient, RmMod};
 use crate::rate_limit::RateLimitGate;
 use crate::remote::client::RemoteClientService;
+use crate::steam_workshop::{SteamWorkshopClient, SteamWorkshopItem, SteamWorkshopQueryOpts};
 use crate::thunderstore::{ThunderstoreClient, TsPackageDetail};
 
 const BROWSE_CACHE_TTL: Duration = Duration::from_secs(90);
@@ -58,6 +60,11 @@ struct MobileCatalogHit {
     modio_game_id: Option<u32>,
     modio_mod_id: Option<u64>,
     profile_url: Option<String>,
+    steam_app_id: Option<u32>,
+    steam_published_file_id: Option<u64>,
+    steam_time_updated: Option<u64>,
+    steam_file_size: Option<u64>,
+    raftmodding_mod_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,12 +76,16 @@ struct MobileCatalogSearchPage {
     nexus_available: bool,
     thunderstore_available: bool,
     modio_available: bool,
+    steam_available: bool,
+    raftmodding_available: bool,
 }
 
 struct GameCatalogMeta {
     nexus_domain: Option<String>,
     thunderstore_community: Option<String>,
     modio_game_id: Option<u32>,
+    steam_workshop_app_id: Option<u32>,
+    raftmodding_enabled: bool,
     adult_content: bool,
 }
 
@@ -109,6 +120,11 @@ impl MobileCatalogService {
             Some(k) => Ok(Some(ModioClient::new(k)?)),
             None => Ok(None),
         }
+    }
+
+    fn steam_workshop_client(&self) -> Result<SteamWorkshopClient> {
+        let key = self.remote.load_synced_steam_api_key().ok().flatten();
+        SteamWorkshopClient::new(key, Some(Arc::clone(&self.rate_limit)))
     }
 
     fn thunderstore_client(&self) -> Result<ThunderstoreClient> {
@@ -151,11 +167,22 @@ impl MobileCatalogService {
             .get("modio_game_id")
             .and_then(|v| v.as_u64())
             .map(|n| n as u32);
+        let steam_workshop_app_id = game
+            .get("steam_workshop_app_id")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .filter(|&id| id > 0);
+        let raftmodding_enabled = game
+            .get("raftmodding_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         Ok(GameCatalogMeta {
             nexus_domain,
             thunderstore_community,
             modio_game_id,
+            steam_workshop_app_id,
+            raftmodding_enabled,
             adult_content: snap.account.adult_content,
         })
     }
@@ -217,6 +244,9 @@ impl MobileCatalogService {
             | "get_thunderstore_package"
             | "get_modio_mod"
             | "modio_files"
+            | "get_steam_workshop_mod"
+            | "get_steam_workshop_collection"
+            | "get_raftmodding_mod"
             | "browse_meta" => Some(DETAIL_CACHE_TTL),
             _ => None,
         };
@@ -347,6 +377,35 @@ impl MobileCatalogService {
                 let files = client.list_files(game_id, mod_id, None).await?;
                 Some(serde_json::to_value(files)?)
             }
+            "get_steam_workshop_mod" => {
+                let published_file_id = u64_param("published_file_id")
+                    .or_else(|| u64_param("publishedFileId"))
+                    .ok_or_else(|| anyhow!("missing published_file_id"))?;
+                let client = self.steam_workshop_client()?;
+                let detail = client
+                    .get_published_file_details(&[published_file_id])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("Steam Workshop item {published_file_id} not found"))?;
+                Some(serde_json::to_value(detail)?)
+            }
+            "get_steam_workshop_collection" => {
+                let collection_id = u64_param("collection_id")
+                    .or_else(|| u64_param("collectionId"))
+                    .ok_or_else(|| anyhow!("missing collection_id"))?;
+                let client = self.steam_workshop_client()?;
+                let detail = client.get_collection_full(collection_id).await?;
+                Some(serde_json::to_value(detail)?)
+            }
+            "get_raftmodding_mod" => {
+                let slug = str_param("slug")
+                    .or_else(|| str_param("mod_slug"))
+                    .ok_or_else(|| anyhow!("missing slug"))?;
+                let client = RaftModdingClient::new()?;
+                let m = client.get_mod(&slug).await?;
+                Some(serde_json::to_value(m.to_detail())?)
+            }
             "browse_meta" => {
                 let domain = str_param("domain").ok_or_else(|| anyhow!("missing domain"))?;
                 let adult = self
@@ -401,8 +460,12 @@ impl MobileCatalogService {
         let want_modio = (filter == "all" || filter == "modio")
             && meta.modio_game_id.is_some()
             && author_filter.is_none();
+        let want_steam = (filter == "all" || filter == "steam")
+            && meta.steam_workshop_app_id.is_some()
+            && author_filter.is_none();
+        let want_rm = (filter == "all" || filter == "raftmodding") && meta.raftmodding_enabled;
 
-        if !want_nexus && !want_ts && !want_modio {
+        if !want_nexus && !want_ts && !want_modio && !want_steam && !want_rm {
             bail!("No catalog sources are available for this game with the selected filter.");
         }
 
@@ -479,13 +542,63 @@ impl MobileCatalogService {
             Ok((hits, total as u64))
         };
 
-        let (nexus_res, ts_res, modio_res) = tokio::join!(nexus_fut, ts_fut, modio_fut);
+        let steam_fut = async {
+            if !want_steam {
+                return Ok::<(Vec<MobileCatalogHit>, u64), anyhow::Error>((Vec::new(), 0));
+            }
+            let Some(app_id) = meta.steam_workshop_app_id else {
+                return Ok((Vec::new(), 0));
+            };
+            let client = self.steam_workshop_client()?;
+            if !client.has_api_key() {
+                if filter == "steam" {
+                    bail!("Steam Web API key not synced from desktop. Set one in Desktop Account Connections.");
+                }
+                return Ok((Vec::new(), 0));
+            }
+            let page_num = (offset / count.max(1)) + 1;
+            let opts = SteamWorkshopQueryOpts {
+                app_id,
+                query: query.to_string(),
+                sort: sort.clone(),
+                tags_include: Vec::new(),
+                tags_exclude: Vec::new(),
+                collections_only: false,
+                page: page_num,
+                num_per_page: count,
+            };
+            let page = client.query_files(&opts).await?;
+            let hits = page.items.into_iter().map(hit_from_steam).collect();
+            Ok((hits, page.total as u64))
+        };
+
+        let rm_fut = async {
+            if !want_rm {
+                return Ok::<(Vec<MobileCatalogHit>, u64), anyhow::Error>((Vec::new(), 0));
+            }
+            let client = RaftModdingClient::new()?;
+            let all_mods = client.list_mods().await?;
+            let (slice, total) = raftmodding::filter_and_sort_mods(
+                &all_mods,
+                query,
+                &sort,
+                author_filter.as_deref(),
+                category.as_deref(),
+                offset as usize,
+                count as usize,
+            );
+            let hits = slice.into_iter().map(hit_from_raftmodding).collect();
+            Ok((hits, total as u64))
+        };
+
+        let (nexus_res, ts_res, modio_res, steam_res, rm_res) =
+            tokio::join!(nexus_fut, ts_fut, modio_fut, steam_fut, rm_fut);
 
         let mut items = Vec::new();
         let mut total_count: u64 = 0;
         let mut first_err: Option<anyhow::Error> = None;
 
-        for res in [nexus_res, ts_res, modio_res] {
+        for res in [nexus_res, ts_res, modio_res, steam_res, rm_res] {
             match res {
                 Ok((mut hits, total)) => {
                     items.append(&mut hits);
@@ -536,6 +649,8 @@ impl MobileCatalogService {
             nexus_available: meta.nexus_domain.is_some(),
             thunderstore_available: meta.thunderstore_community.is_some(),
             modio_available: meta.modio_game_id.is_some(),
+            steam_available: meta.steam_workshop_app_id.is_some(),
+            raftmodding_available: meta.raftmodding_enabled,
         })
     }
 
@@ -664,6 +779,30 @@ impl MobileCatalogService {
                         }
                     }
                 }
+                "steam" => {
+                    let Some(pub_id) = m.get("steam_published_file_id").and_then(|v| v.as_u64())
+                    else {
+                        continue;
+                    };
+                    let current_ts = m
+                        .get("steam_time_updated")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if let Ok(client) = self.steam_workshop_client() {
+                        if let Ok(details) = client.get_published_file_details(&[pub_id]).await {
+                            if let Some(remote) = details.into_iter().next() {
+                                if remote.time_updated > current_ts && remote.time_updated > 0 {
+                                    updates.push(serde_json::json!({
+                                        "staged_id": staged_id,
+                                        "available_version": crate::steam_workshop::format_timestamp_version(remote.time_updated),
+                                        "source": "steam",
+                                        "steam_time_updated": remote.time_updated,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -700,6 +839,11 @@ fn hit_from_nexus(m: ModSearchHit, fallback_domain: &str) -> MobileCatalogHit {
         modio_game_id: None,
         modio_mod_id: None,
         profile_url: None,
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: None,
     }
 }
 
@@ -728,6 +872,11 @@ fn hit_from_ts(p: TsPackageDetail) -> MobileCatalogHit {
         modio_game_id: None,
         modio_mod_id: None,
         profile_url: None,
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: None,
     }
 }
 
@@ -763,6 +912,102 @@ fn hit_from_modio(m: ModioModHit) -> MobileCatalogHit {
         } else {
             Some(m.profile_url)
         },
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: None,
+    }
+}
+
+fn hit_from_steam(item: SteamWorkshopItem) -> MobileCatalogHit {
+    MobileCatalogHit {
+        source: "steam",
+        id: format!("steam:{}:{}", item.app_id, item.published_file_id),
+        name: item.title,
+        summary: item.short_description,
+        picture_url: item.preview_url,
+        author: item.author,
+        downloads: Some(item.subscriptions),
+        endorsements: Some(item.favorited),
+        category: item.tags.first().cloned(),
+        tags: item.tags,
+        mod_id: None,
+        domain_name: None,
+        community: None,
+        namespace: None,
+        package_name: None,
+        full_name: None,
+        package_url: None,
+        rating_score: None,
+        latest_version: crate::steam_workshop::format_timestamp_version(item.time_updated),
+        modio_game_id: None,
+        modio_mod_id: None,
+        profile_url: Some(item.workshop_url),
+        steam_app_id: Some(item.app_id),
+        steam_published_file_id: Some(item.published_file_id),
+        steam_time_updated: Some(item.time_updated),
+        steam_file_size: Some(item.file_size),
+        raftmodding_mod_id: None,
+    }
+}
+
+fn hit_from_raftmodding(m: &RmMod) -> MobileCatalogHit {
+    let latest_version = m.latest_version().map(|v| v.version.clone());
+    let profile_url = m.mod_url();
+    let category = {
+        let c = m.category.trim();
+        if c.is_empty() {
+            None
+        } else {
+            Some(c.to_string())
+        }
+    };
+    let tags = category.iter().cloned().collect();
+    let summary = {
+        let s = m.description.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    };
+    let author = {
+        let a = m.author.trim();
+        if a.is_empty() {
+            None
+        } else {
+            Some(a.to_string())
+        }
+    };
+    MobileCatalogHit {
+        source: "raftmodding",
+        id: format!("raftmodding:{}", m.id),
+        name: m.title.clone(),
+        summary,
+        picture_url: m.picture_url(),
+        author,
+        downloads: Some(m.total_downloads()),
+        endorsements: None,
+        category,
+        tags,
+        mod_id: None,
+        domain_name: None,
+        community: None,
+        namespace: None,
+        package_name: None,
+        full_name: None,
+        package_url: None,
+        rating_score: None,
+        latest_version,
+        modio_game_id: None,
+        modio_mod_id: None,
+        profile_url: Some(profile_url),
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: Some(m.id.clone()),
     }
 }
 

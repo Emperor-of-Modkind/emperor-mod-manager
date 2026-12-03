@@ -51,6 +51,15 @@ export function shareModMetadataKey(m: ShareModEntry): string | null {
     if (!m.game_id || !m.mod_id) return null;
     return `modio:${m.game_id}:${m.mod_id}`;
   }
+  if (m.s === "steam") {
+    if (!m.game_id || !m.mod_id) return null;
+    return `steam:${m.game_id}:${m.mod_id}`;
+  }
+  if (m.s === "raftmodding") {
+    const slug = m.name?.trim().toLowerCase();
+    if (!slug) return null;
+    return `raftmodding:${slug}`;
+  }
   return null;
 }
 
@@ -65,7 +74,11 @@ export function catalogHitFromShareMod(
       ? `nexus:${m.domain ?? ""}:${m.mod_id ?? 0}`
       : m.s === "thunderstore"
         ? `thunderstore:${m.community ?? ""}:${m.namespace ?? ""}:${m.name ?? ""}`
-        : `modio:${m.game_id ?? 0}:${m.mod_id ?? 0}`);
+        : m.s === "steam"
+          ? `steam:${m.game_id ?? 0}:${m.mod_id ?? 0}`
+          : m.s === "raftmodding"
+            ? `raftmodding:${m.name ?? ""}`
+            : `modio:${m.game_id ?? 0}:${m.mod_id ?? 0}`);
   return {
     source: m.s,
     id,
@@ -91,6 +104,9 @@ export function catalogHitFromShareMod(
     latest_version: m.version ?? null,
     modio_game_id: m.s === "modio" ? (m.game_id ?? null) : null,
     modio_mod_id: m.s === "modio" ? (m.mod_id ?? null) : null,
+    steam_app_id: m.s === "steam" ? (m.game_id ?? null) : null,
+    steam_published_file_id: m.s === "steam" ? (m.mod_id ?? null) : null,
+    raftmodding_mod_id: m.s === "raftmodding" ? (m.name ?? null) : null,
     profile_url: null,
   };
 }
@@ -249,6 +265,10 @@ export const ShareModList = memo(function ShareModList({
         detailParts.push(`${m.community}/${m.namespace}-${m.name}`);
       } else if (m.s === "modio") {
         detailParts.push(`game ${m.game_id} mod ${m.mod_id}`);
+      } else if (m.s === "steam") {
+        detailParts.push(`workshop ${m.mod_id}`);
+      } else if (m.s === "raftmodding") {
+        detailParts.push(`raftmodding ${m.name ?? ""}`);
       }
       const handleOpen = onOpenMod
         ? () => onOpenMod(catalogHitFromShareMod(m, meta))
@@ -412,6 +432,8 @@ export function ContainedModsSection({
                 ["nexus", "Nexus"] as const,
                 ["thunderstore", "Thunderstore"] as const,
                 ["modio", "mod.io"] as const,
+                ["steam", "Steam Workshop"] as const,
+                ["raftmodding", "RaftModding"] as const,
               ] as const
             ).map(([id, label]) => (
               <SegmentTab
@@ -488,6 +510,8 @@ export type CollectionStatsSummary = {
   nexus_count: number;
   thunderstore_count: number;
   modio_count: number;
+  steam_count?: number;
+  raftmodding_count?: number;
   game_versions?: string[] | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -507,6 +531,8 @@ export function CollectionStats({ entry }: { entry: CollectionStatsSummary }) {
         <span>{entry.thunderstore_count} Thunderstore</span>
       ) : null}
       {entry.modio_count ? <span>{entry.modio_count} mod.io</span> : null}
+      {entry.steam_count ? <span>{entry.steam_count} Steam</span> : null}
+      {entry.raftmodding_count ? <span>{entry.raftmodding_count} RaftModding</span> : null}
       {builtFor ? <span>Built for {builtFor}</span> : null}
       {created ? <span>Created {created}</span> : null}
       {updated ? <span>Updated {updated}</span> : null}

@@ -24,6 +24,8 @@ UPDATE_SRC="$SRC_TAURI/android-plugin/AppUpdatePlugin.kt"
 UPDATE_DEST="$GEN_ANDROID/app/src/main/java/dev/emperormodmanager/mobile/AppUpdatePlugin.kt"
 THEME_SRC="$SRC_TAURI/android-plugin/ThemePlugin.kt"
 THEME_DEST="$GEN_ANDROID/app/src/main/java/dev/emperormodmanager/mobile/ThemePlugin.kt"
+QR_SCANNER_SRC="$SRC_TAURI/android-plugin/QrScannerPlugin.kt"
+QR_SCANNER_DEST="$GEN_ANDROID/app/src/main/java/dev/emperormodmanager/mobile/QrScannerPlugin.kt"
 FILE_PATHS_SRC="$SRC_TAURI/android-plugin/file_paths.xml"
 FILE_PATHS_DEST="$GEN_ANDROID/app/src/main/res/xml/file_paths.xml"
 
@@ -187,6 +189,11 @@ if [[ -f "$THEME_SRC" ]]; then
   cp "$THEME_SRC" "$THEME_DEST"
   log "Synced ThemePlugin.kt -> ${THEME_DEST#"$ROOT/"}"
 fi
+if [[ -f "$QR_SCANNER_SRC" ]]; then
+  mkdir -p "$(dirname "$QR_SCANNER_DEST")"
+  cp "$QR_SCANNER_SRC" "$QR_SCANNER_DEST"
+  log "Synced QrScannerPlugin.kt -> ${QR_SCANNER_DEST#"$ROOT/"}"
+fi
 if [[ -f "$FILE_PATHS_SRC" ]]; then
   mkdir -p "$(dirname "$FILE_PATHS_DEST")"
   cp "$FILE_PATHS_SRC" "$FILE_PATHS_DEST"
@@ -204,12 +211,21 @@ if [[ -f "$MANIFEST" ]]; then
     "android.permission.ACCESS_NETWORK_STATE" \
     "android.permission.ACCESS_WIFI_STATE" \
     "android.permission.CHANGE_WIFI_MULTICAST_STATE" \
-    "android.permission.REQUEST_INSTALL_PACKAGES"; do
+    "android.permission.REQUEST_INSTALL_PACKAGES" \
+    "android.permission.CAMERA"; do
     if ! grep -q "$perm" "$MANIFEST"; then
       sed -i "s|<application|    <uses-permission android:name=\"${perm}\" />\n    <application|" "$MANIFEST"
       log "Added permission $perm to AndroidManifest.xml"
     fi
   done
+  if ! grep -q 'android.hardware.camera' "$MANIFEST"; then
+    sed -i 's|<application|    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application|' "$MANIFEST"
+    log "Added optional camera feature to AndroidManifest.xml"
+  fi
+  if ! grep -q 'android:scheme="emperor"' "$MANIFEST"; then
+    sed -i 's|</activity>|            <intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="emperor" android:host="pair" /></intent-filter>\n        </activity>|' "$MANIFEST"
+    log "Added emperor://pair deep-link intent filter to AndroidManifest.xml"
+  fi
   if ! grep -q '\.fileprovider' "$MANIFEST"; then
     sed -i 's|</application>|        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" /></provider>\n    </application>|' "$MANIFEST"
     log "Added FileProvider to AndroidManifest.xml"
@@ -225,6 +241,18 @@ if [[ -f "$GRADLE_FILE" ]]; then
   if ! grep -q 'androidx.window:window' "$GRADLE_FILE"; then
     sed -i 's|dependencies {|dependencies {\n    implementation("androidx.window:window:1.3.0")|' "$GRADLE_FILE"
     log "Added androidx.window:window:1.3.0 to app/build.gradle.kts"
+  fi
+  if ! grep -q 'zxing-android-embedded' "$GRADLE_FILE"; then
+    sed -i 's|dependencies {|dependencies {\n    implementation("com.journeyapps:zxing-android-embedded:4.3.0")|' "$GRADLE_FILE"
+    log "Added com.journeyapps:zxing-android-embedded:4.3.0 to app/build.gradle.kts"
+  fi
+fi
+
+PROGUARD_FILE="$GEN_ANDROID/app/proguard-rules.pro"
+if [[ -f "$PROGUARD_FILE" ]]; then
+  if ! grep -q 'dev.emperormodmanager.mobile' "$PROGUARD_FILE"; then
+    printf '\n-keep class dev.emperormodmanager.mobile.** { *; }\n' >> "$PROGUARD_FILE"
+    log "Added ProGuard keep rules for dev.emperormodmanager.mobile.**"
   fi
 fi
 

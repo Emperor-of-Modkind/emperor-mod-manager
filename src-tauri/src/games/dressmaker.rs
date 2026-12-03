@@ -115,6 +115,25 @@ impl GamePlugin for DressmakerPlugin {
         super::unity_bepinex::bepinex_log_sources(install_path)
     }
 
+    fn bepinex_loader(&self, install_path: &Path) -> Option<super::BepInExBuild> {
+        super::unity_bepinex::select_bepinex_build(
+            "bepinex",
+            super::unity_bepinex::detect_unity_runtime(install_path),
+        )
+    }
+
+    fn has_plugin_tools(&self) -> bool {
+        true
+    }
+
+    fn detect_staged_plugin_tool(&self, content_root: &Path) -> Option<&'static str> {
+        if looks_like_bepinex_pack(content_root) {
+            Some(super::bepinex_install::TOOL_BEPINEX)
+        } else {
+            None
+        }
+    }
+
     fn staging_deploy_warnings(&self, content_root: &Path, mod_name: &str) -> Vec<String> {
         if staged_kind(content_root) == StagedKind::InstallRoot
             && (looks_like_bepinex_pack(content_root) || looks_like_game_overwrite(content_root))

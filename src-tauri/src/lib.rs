@@ -42,10 +42,12 @@ mod mods;
 mod nexus;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod p2p;
+mod raftmodding;
 mod rate_limit;
 mod remote;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod share;
+mod steam_workshop;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod system_theme;
 mod thunderstore;
@@ -108,6 +110,22 @@ pub fn run() {
                         Ok(())
                     })
                     .build(),
+            )
+            .plugin(
+                tauri::plugin::Builder::<tauri::Wry, ()>::new("qr-scanner")
+                    .setup(|app, api| {
+                        use tauri::Manager;
+                        if let Ok(handle) = api.register_android_plugin(
+                            "dev.emperormodmanager.mobile",
+                            "QrScannerPlugin",
+                        ) {
+                            app.manage(mobile_commands::AndroidQrScannerHandle(
+                                std::sync::Arc::new(handle),
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .build(),
             );
     }
 
@@ -118,6 +136,7 @@ pub fn run() {
             app_update::check_app_update,
             app_update::install_app_update,
             mobile_commands::discover_lan_desktops,
+            mobile_commands::scan_pairing_qr,
             mobile_commands::pair_with_desktop,
             mobile_commands::unpair_desktop,
             mobile_commands::get_mobile_connection_state,
@@ -274,6 +293,7 @@ pub fn run() {
             commands::get_launcher_install_options,
             commands::request_launcher_install,
             commands::cancel_launcher_install,
+            commands::set_library_game_override,
             commands::get_steam_sync_status,
             commands::set_steam_sync_config,
             commands::clear_steam_api_key,
@@ -291,6 +311,7 @@ pub fn run() {
             commands::detect_ue_layout,
             commands::suggest_catalog_ids,
             commands::suggest_catalog_ids_batch,
+            commands::backfill_steam_workshop_catalogs,
             commands::unmanage_game,
             commands::get_unmanage_collection_status,
             commands::get_game_health,
@@ -329,12 +350,30 @@ pub fn run() {
             commands::get_modio_mod,
             commands::modio_files,
             commands::download_modio_mod,
+            commands::get_raftmodding_mod,
+            commands::download_raftmodding_mod,
+            commands::get_steam_workshop_mod,
+            commands::get_steam_workshop_collection,
+            commands::check_steamcmd_status,
+            commands::install_steamcmd,
+            commands::set_steamcmd_path,
+            commands::steamcmd_login,
+            commands::steamcmd_login_cancel,
+            commands::steamcmd_test_session,
+            commands::steamcmd_logout,
+            commands::open_steam_workshop_subscribe,
+            commands::scan_local_steam_workshop,
+            commands::import_local_steam_workshop_mods,
+            commands::download_steam_workshop_mod,
+            commands::download_steam_workshop_collection,
             commands::get_game,
             commands::get_mod,
             commands::missing_nexus_requirements,
             commands::check_mod_game_versions,
             commands::advise_collection_versions,
             commands::nexus_mod_requirements,
+            commands::steam_mod_requirements,
+            commands::raftmodding_mod_requirements,
             commands::link_staged_requirements,
             commands::mod_files,
             commands::search_collections,
@@ -443,6 +482,7 @@ pub fn run() {
             tools::set_autohdr_vk_config,
             tools::detect_game_executables,
             tools::get_game_tools,
+            tools::get_all_game_plugin_tools,
             tools::set_game_tools,
             tools::sync_game_tools,
             tools::check_game_plugin_tool_updates,

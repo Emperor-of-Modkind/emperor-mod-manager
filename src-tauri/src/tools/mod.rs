@@ -56,6 +56,14 @@ pub struct GameToolsResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GamePluginToolsGroup {
+    pub game_id: String,
+    pub game_title: String,
+    pub plugin_id: String,
+    pub tools: Vec<PluginToolStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolUpdatesResponse {
     pub lsfg_vk: ToolStatus,
     pub autohdr_vk: ToolStatus,
@@ -450,6 +458,38 @@ fn managed_game_plugin_and_install(
     let plugin = games::plugin_by_id(&game.plugin_id)
         .ok_or_else(|| format!("unknown game plugin: {}", game.plugin_id))?;
     Ok((plugin, std::path::PathBuf::from(&game.install_path)))
+}
+
+#[tauri::command]
+pub fn get_all_game_plugin_tools(
+    state: State<'_, AppState>,
+) -> Result<Vec<GamePluginToolsGroup>, String> {
+    let managed = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        cfg.managed_games.clone()
+    };
+    let mut groups = Vec::new();
+    for game in managed {
+        let Some(plugin) = games::plugin_by_id(&game.plugin_id) else {
+            continue;
+        };
+        if !plugin.has_plugin_tools() {
+            continue;
+        }
+        let install = std::path::Path::new(&game.install_path);
+        let _ = plugin.adopt_legacy_plugin_tools(&state.paths, &game.id, install);
+        let tools = plugin.plugin_tools_status(&state.paths, &game.id, install);
+        if tools.is_empty() {
+            continue;
+        }
+        groups.push(GamePluginToolsGroup {
+            game_id: game.id,
+            game_title: game.title,
+            plugin_id: game.plugin_id,
+            tools,
+        });
+    }
+    Ok(groups)
 }
 
 #[tauri::command]

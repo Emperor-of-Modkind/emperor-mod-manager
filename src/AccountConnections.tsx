@@ -1,4 +1,4 @@
-import type { Settings, SteamSyncStatus } from "./types";
+import type { Settings, SteamCmdStatus, SteamSyncStatus } from "./types";
 
 type AccountConnectionsProps = {
   settings: Settings | null;
@@ -24,6 +24,14 @@ type AccountConnectionsProps = {
   onSaveSteamSync?: (enabled: boolean) => void;
   onClearSteamApiKey?: () => void;
   onSyncSteamNow?: () => void;
+  steamCmdStatus?: SteamCmdStatus | null;
+  steamCmdPathInput?: string;
+  onSteamCmdPathInput?: (value: string) => void;
+  steamCmdBusy?: boolean;
+  onOpenSteamCmdSetup?: () => void;
+  onLogoutSteamCmd?: () => void;
+  onInstallSteamCmd?: () => void;
+  onSaveSteamCmdPath?: (path: string | null) => void;
 };
 
 export function AccountConnections({
@@ -50,6 +58,14 @@ export function AccountConnections({
   onSaveSteamSync,
   onClearSteamApiKey,
   onSyncSteamNow,
+  steamCmdStatus,
+  steamCmdPathInput = "",
+  onSteamCmdPathInput,
+  steamCmdBusy = false,
+  onOpenSteamCmdSetup,
+  onLogoutSteamCmd,
+  onInstallSteamCmd,
+  onSaveSteamCmdPath,
 }: AccountConnectionsProps) {
   return (
     <>
@@ -316,6 +332,97 @@ export function AccountConnections({
               </button>
             </div>
           </details>
+        </>
+      )}
+
+      {(onOpenSteamCmdSetup || onInstallSteamCmd) && (
+        <>
+          <h2 style={{ marginTop: "1.5rem" }}>Steam Workshop Downloader (SteamCMD)</h2>
+          <p>
+            Emperor uses an isolated SteamCMD instance to download Steam Workshop
+            mods without touching your desktop Steam client or libraries. Sign in
+            through the setup modal for games that require Steam ownership.
+          </p>
+          {steamCmdStatus && (
+            <div className="status-card" data-testid="steamcmd-status-card">
+              <span className={steamCmdStatus.installed ? "pill ok" : "pill muted"}>
+                {steamCmdStatus.installed
+                  ? `SteamCMD: Ready (${steamCmdStatus.source ?? "detected"})`
+                  : "SteamCMD: Not installed"}
+              </span>
+              <span className={steamCmdStatus.username ? "pill ok" : "pill muted"}>
+                {steamCmdStatus.username
+                  ? `Account: ${steamCmdStatus.username}`
+                  : "Account: Anonymous"}
+              </span>
+              {steamCmdStatus.path && (
+                <span className="pill muted" title={steamCmdStatus.path}>
+                  {steamCmdStatus.path}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="actions">
+            {onOpenSteamCmdSetup ? (
+              <button
+                type="button"
+                disabled={steamCmdBusy}
+                onClick={onOpenSteamCmdSetup}
+              >
+                {steamCmdStatus?.installed && steamCmdStatus?.username
+                  ? "Manage SteamCMD"
+                  : "Set up SteamCMD"}
+              </button>
+            ) : (
+              onInstallSteamCmd && (
+                <button
+                  type="button"
+                  disabled={steamCmdBusy}
+                  onClick={onInstallSteamCmd}
+                >
+                  {steamCmdBusy
+                    ? "Installing SteamCMD…"
+                    : steamCmdStatus?.installed
+                      ? "Reinstall managed SteamCMD"
+                      : "Install SteamCMD"}
+                </button>
+              )
+            )}
+            {steamCmdStatus?.username && onLogoutSteamCmd && (
+              <button
+                type="button"
+                className="danger"
+                disabled={steamCmdBusy}
+                onClick={onLogoutSteamCmd}
+              >
+                Sign out
+              </button>
+            )}
+          </div>
+          {!onOpenSteamCmdSetup && onSaveSteamCmdPath && (
+            <details style={{ marginTop: "1rem" }}>
+              <summary style={{ cursor: "pointer" }}>
+                Custom SteamCMD executable path
+              </summary>
+              <div className="row" style={{ marginTop: "0.75rem" }}>
+                <input
+                  type="text"
+                  placeholder="/path/to/steamcmd (leave empty for auto)"
+                  value={steamCmdPathInput}
+                  onChange={(e) => onSteamCmdPathInput?.(e.target.value)}
+                />
+                <button
+                  type="button"
+                  disabled={steamCmdBusy}
+                  onClick={() =>
+                    onSaveSteamCmdPath(steamCmdPathInput.trim() || null)
+                  }
+                >
+                  Save path
+                </button>
+              </div>
+            </details>
+          )}
         </>
       )}
     </>

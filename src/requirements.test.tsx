@@ -11,6 +11,7 @@ import {
   nexusIgnoreKey,
   RequirementsDialog,
   stagedIgnoreKey,
+  steamIgnoreKey,
   versionIgnoreKey,
   withoutIgnoredDisabled,
   withoutIgnoredRequirements,
@@ -18,7 +19,12 @@ import {
 } from "./RequirementsDialog";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useState } from "react";
-import type { IgnoredRequirement, MissingRequirements, NexusRequirementDownload } from "./types";
+import type {
+  IgnoredRequirement,
+  MissingRequirements,
+  NexusRequirementDownload,
+  SteamRequirementDownload,
+} from "./types";
 
 const sample: MissingRequirements = {
   nexus: [
@@ -768,6 +774,142 @@ describe("RequirementsDialog", () => {
     ]);
     expect(document.querySelector(".requirements-select-all")).toBeNull();
     expect(document.body.textContent).toContain("No missing requirements");
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it("reviews, filters ignored, and queues selected Steam Workshop requirements", async () => {
+    const steamReqs: MissingRequirements = {
+      nexus: [],
+      steam: [
+        {
+          app_id: 108600,
+          published_file_id: 3400001,
+          name: "Project Viewpoint",
+          url: "https://steamcommunity.com/sharedfiles/filedetails/?id=3400001",
+          required_by: ["steam_3400009"],
+          required_by_names: ["Viewpoint - Visible Loot"],
+        },
+        {
+          app_id: 108600,
+          published_file_id: 3400002,
+          name: "6282 3D models for Viewpoint",
+          url: "https://steamcommunity.com/sharedfiles/filedetails/?id=3400002",
+          required_by: ["steam_3400009"],
+          required_by_names: ["Viewpoint - Visible Loot"],
+        },
+      ],
+      external: [],
+      dlc: [],
+    };
+
+    const filtered = withoutIgnoredRequirements(steamReqs, [
+      { key: steamIgnoreKey(steamReqs.steam![1]), name: steamReqs.steam![1].name },
+    ]);
+    expect(filtered.steam?.map((row) => row.published_file_id)).toEqual([3400001]);
+
+    const stripHtml = renderToStaticMarkup(
+      <MissingRequirementsStrip requirements={steamReqs} onReview={() => {}} />,
+    );
+    expect(stripHtml).toContain("2 missing requirements");
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+    let queuedSteam: SteamRequirementDownload[] = [];
+    await act(async () => {
+      root.render(
+        <RequirementsDialog
+          requirements={steamReqs}
+          disabled={[]}
+          isPremium
+          busy={false}
+          onClose={() => {}}
+          onAddSelected={() => {}}
+          onAddSelectedSteam={(selected) => {
+            queuedSteam = selected;
+          }}
+          onEnable={() => {}}
+          onDisable={() => {}}
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain("Steam Workshop");
+    expect(document.body.textContent).toContain("Project Viewpoint");
+    expect(document.body.textContent).not.toContain("No missing requirements.");
+    const secondBox = document.querySelector(
+      'input[aria-label="Download 6282 3D models for Viewpoint"]',
+    ) as HTMLInputElement;
+    expect(secondBox).not.toBeNull();
+    await act(async () => {
+      secondBox.click();
+    });
+    const addBtn = [...document.querySelectorAll("button")].find(
+      (el) => el.textContent === "Download selected",
+    ) as HTMLButtonElement;
+    expect(addBtn).toBeDefined();
+    await act(async () => {
+      addBtn.click();
+    });
+    expect(queuedSteam.map((row) => row.published_file_id)).toEqual([3400002]);
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it("queues checked RaftModding requirements via onAddSelectedRaftmodding", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+    const rmReq = {
+      mod_slug: "extra-settings-api",
+      name: "Extra Settings API",
+      url: "https://www.raftmodding.com/mods/extra-settings-api",
+      required_by: ["rm-1"],
+      required_by_names: ["Craft From All Storage"],
+    };
+    const queued: (typeof rmReq)[][] = [];
+    await act(async () => {
+      root.render(
+        <RequirementsDialog
+          requirements={{
+            nexus: [],
+            steam: [],
+            raftmodding: [rmReq],
+            external: [],
+            dlc: [],
+          }}
+          disabled={[]}
+          isPremium={false}
+          busy={false}
+          onClose={() => {}}
+          onAddSelected={() => {}}
+          onAddSelectedRaftmodding={(rows) => queued.push(rows)}
+          onEnable={() => {}}
+          onDisable={() => {}}
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain("Extra Settings API");
+    expect(document.body.textContent).toContain("RaftModding");
+    const box = document.querySelector(
+      'input[aria-label="Download Extra Settings API"]',
+    ) as HTMLInputElement;
+    expect(box).not.toBeNull();
+    await act(async () => {
+      box.click();
+    });
+    const submit = Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Download selected"),
+    ) as HTMLButtonElement;
+    expect(submit).toBeTruthy();
+    await act(async () => {
+      submit.click();
+    });
+    expect(queued).toEqual([[rmReq]]);
     await act(async () => {
       root.unmount();
     });

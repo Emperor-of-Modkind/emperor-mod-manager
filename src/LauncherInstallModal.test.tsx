@@ -193,4 +193,93 @@ describe("LauncherInstallModal", () => {
       }),
     );
   });
+
+  it("renders rich metadata, disk-fit indicator, saved collections callout, and quick actions", async () => {
+    vi.mocked(api.getLauncherInstallOptions).mockResolvedValue({
+      source: "steam",
+      external_id: "489830",
+      title: "Skyrim Special Edition",
+      default_install_dir: null,
+      default_dir_free_bytes: null,
+      steam_libraries: [
+        { path: "/fast/steam", free_bytes: 120_000_000_000 },
+        { path: "/tiny/steam", free_bytes: 2_000_000_000 },
+      ],
+      platforms: ["windows"],
+      dlcs: [],
+      languages: [],
+      cli_available: false,
+      cli_name: null,
+      handoff_url: "steam://install/489830",
+      handoff_note: "Steam's native install dialog will open.",
+    });
+
+    const onToggleFavorite = vi.fn();
+    const onToggleHidden = vi.fn();
+    const onOpenExternalUrl = vi.fn();
+    const onOpenCollections = vi.fn();
+
+    const richGame: LibraryGame = {
+      ...steamGame,
+      install_size_bytes: 15_000_000_000,
+      developer: "Bethesda Game Studios",
+      release_year: 2016,
+      playtime_minutes: 1200,
+      review_percentage: 94,
+      steam_deck: "playable",
+      genres: ["RPG"],
+      features: ["singleplayer", "workshop"],
+      store_url: "https://store.steampowered.com/app/489830",
+    };
+
+    await act(async () => {
+      root.render(
+        <LauncherInstallModal
+          game={richGame}
+          coverSrc={null}
+          progress={null}
+          savedCollectionCount={2}
+          onClose={() => {}}
+          onRescan={() => {}}
+          onInstallStarted={() => {}}
+          onCancelInstall={() => {}}
+          onToggleFavorite={onToggleFavorite}
+          onToggleHidden={onToggleHidden}
+          onOpenExternalUrl={onOpenExternalUrl}
+          onOpenCollections={onOpenCollections}
+        />,
+      );
+    });
+
+    expect(document.body.textContent).toContain("Bethesda Game Studios");
+    expect(document.body.textContent).toContain("94% Positive");
+    expect(document.body.textContent).toContain("Deck Playable");
+    expect(document.body.textContent).toContain("2 saved mod collections");
+    expect(document.body.textContent).toContain("Fits");
+    expect(document.body.textContent).toContain("Low space");
+
+    const favBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Favorite"),
+    );
+    await act(async () => {
+      favBtn?.click();
+    });
+    expect(onToggleFavorite).toHaveBeenCalledWith(richGame, true);
+
+    const hideBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Hide"),
+    );
+    await act(async () => {
+      hideBtn?.click();
+    });
+    expect(onToggleHidden).toHaveBeenCalledWith(richGame, true);
+
+    const nexusBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Nexus Mods"),
+    );
+    await act(async () => {
+      nexusBtn?.click();
+    });
+    expect(onOpenExternalUrl).toHaveBeenCalledWith("https://www.nexusmods.com/skyrimspecialedition");
+  });
 });

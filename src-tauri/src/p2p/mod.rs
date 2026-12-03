@@ -1105,6 +1105,15 @@ fn share_mod_identity(m: &share::ShareModEntry) -> String {
             m.game_id.unwrap_or(0),
             m.mod_id.unwrap_or(0)
         ),
+        share::ShareModSource::Steam => format!(
+            "steam:{}:{}",
+            m.game_id.unwrap_or(0),
+            m.mod_id.unwrap_or(0)
+        ),
+        share::ShareModSource::Raftmodding => format!(
+            "raftmodding:{}",
+            m.name.as_deref().unwrap_or("")
+        ),
     }
 }
 
@@ -5494,6 +5503,8 @@ mod tests {
                 nexus_domain: Some("skyrimspecialedition".into()),
                 thunderstore_community: None,
                 modio_game_id: None,
+                steam_workshop_app_id: None,
+                raftmodding_enabled: None,
                 title: Some("Skyrim SE".into()),
                 project_name: None,
             },
@@ -6090,6 +6101,8 @@ mod tests {
                 nexus_domain: Some("skyrimspecialedition".into()),
                 thunderstore_community: None,
                 modio_game_id: None,
+                steam_workshop_app_id: None,
+                raftmodding_enabled: None,
                 title: Some(game_title.into()),
                 project_name: None,
             },
@@ -6979,6 +6992,8 @@ mod tests {
                     nexus_count: 0,
                     thunderstore_count: 0,
                     modio_count: 0,
+                    steam_count: 0,
+                    raftmodding_count: 0,
                     share_id: None,
                 },
                 crate::share::SavedCollectionEntry {
@@ -6994,6 +7009,8 @@ mod tests {
                     nexus_count: 0,
                     thunderstore_count: 0,
                     modio_count: 0,
+                    steam_count: 0,
+                    raftmodding_count: 0,
                     share_id: None,
                 },
                 crate::share::SavedCollectionEntry {
@@ -7009,6 +7026,8 @@ mod tests {
                     nexus_count: 0,
                     thunderstore_count: 0,
                     modio_count: 0,
+                    steam_count: 0,
+                    raftmodding_count: 0,
                     share_id: None,
                 },
             ],
@@ -7370,6 +7389,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -7485,6 +7506,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),
@@ -7541,6 +7564,8 @@ mod tests {
                 nexus_count: 1,
                 thunderstore_count: 0,
                 modio_count: 0,
+                steam_count: 0,
+                raftmodding_count: 0,
                 share_id: None,
             }],
         };
@@ -8443,6 +8468,8 @@ mod tests {
                         nexus_count: 1,
                         thunderstore_count: 0,
                         modio_count: 0,
+                        steam_count: 0,
+                        raftmodding_count: 0,
                         source_game_id: None,
                         share_id: None,
                         created_at: "2026-11-22T10:00:00Z".into(),
@@ -8458,6 +8485,8 @@ mod tests {
                         nexus_count: 1,
                         thunderstore_count: 0,
                         modio_count: 0,
+                        steam_count: 0,
+                        raftmodding_count: 0,
                         source_game_id: None,
                         share_id: None,
                         created_at: "2026-11-22T10:00:00Z".into(),
@@ -9035,6 +9064,8 @@ mod tests {
                         nexus_count: 1,
                         thunderstore_count: 0,
                         modio_count: 0,
+                        steam_count: 0,
+                        raftmodding_count: 0,
                         source_game_id: None,
                         share_id: None,
                         created_at: "2026-11-22T10:00:00Z".into(),
@@ -9054,6 +9085,8 @@ mod tests {
                         nexus_count: 0,
                         thunderstore_count: 0,
                         modio_count: 0,
+                        steam_count: 0,
+                        raftmodding_count: 0,
                         source_game_id: None,
                         share_id: None,
                         created_at: "2026-11-22T10:00:00Z".into(),

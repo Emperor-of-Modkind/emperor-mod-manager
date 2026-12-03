@@ -102,6 +102,15 @@ pub enum LaunchTarget {
         cwd: PathBuf,
         log_file: PathBuf,
     },
+    #[cfg(target_os = "linux")]
+    ProtonExecutable {
+        proton: PathBuf,
+        exe: PathBuf,
+        compat_data_path: PathBuf,
+        steam_client_path: PathBuf,
+        app_id: String,
+        cwd: PathBuf,
+    },
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -134,6 +143,32 @@ pub fn resolve_modded_launch_target(paths: &Paths, game: &ManagedGame) -> Result
                         log_file: game_root.join("emperor_me3.log"),
                     });
                 }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if game.plugin_id.eq_ignore_ascii_case("raft") {
+            let install = Path::new(&game.install_path);
+            if let Some(rml_exe) = games::rml_tools::rml_launcher_path(install) {
+                let app_id = steam_app_id_from_install(&game.install_path)
+                    .unwrap_or_else(|| games::rml_tools::RAFT_STEAM_APP_ID.to_string());
+                if let Some(rt) = games::rml_tools::resolve_proton_runtime(install, &app_id) {
+                    return Ok(LaunchTarget::ProtonExecutable {
+                        proton: rt.proton,
+                        exe: rml_exe,
+                        compat_data_path: rt.compat_data_path,
+                        steam_client_path: rt.steam_client_path,
+                        app_id,
+                        cwd: install.to_path_buf(),
+                    });
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if game.plugin_id.eq_ignore_ascii_case("raft") {
+            if let Some(rml_exe) =
+                games::rml_tools::rml_launcher_path(Path::new(&game.install_path))
+            {
+                return Ok(LaunchTarget::Executable { path: rml_exe });
             }
         }
     }
@@ -307,6 +342,73 @@ pub fn launch_target(
             let child = cmd
                 .spawn()
                 .with_context(|| format!("launching me3 ({})", binary.display()))?;
+            Ok(Some(child.id()))
+        }
+        #[cfg(target_os = "linux")]
+        LaunchTarget::ProtonExecutable {
+            proton,
+            exe,
+            compat_data_path,
+            steam_client_path,
+            app_id,
+            cwd,
+        } => {
+            let mut argv: Vec<String> = Vec::new();
+            let mut program = proton.as_os_str().to_os_string();
+            if let Some(w) = wrapper.map(str::trim).filter(|s| !s.is_empty()) {
+                // Skip our own Steam RML shim if it was injected into wrappers, since we are
+                // already invoking RMLLauncher.exe directly via Proton.
+                let w_tokens: Vec<&str> = w
+                    .split_whitespace()
+                    .filter(|t| {
+                        let unquoted = t.trim_matches(|c| c == '"' || c == '\'');
+                        !unquoted.ends_with(games::rml_tools::RML_SHIM_NAME)
+                    })
+                    .collect();
+                if let Some((first_w, rest)) = w_tokens.split_first() {
+                    program = std::ffi::OsString::from(first_w);
+                    for tok in rest {
+                        argv.push((*tok).to_string());
+                    }
+                    argv.push(proton.to_string_lossy().into_owned());
+                }
+            }
+            argv.push("waitforexitandrun".to_string());
+            argv.push(exe.to_string_lossy().into_owned());
+            if let Some(extra) = extra_args.map(str::trim).filter(|s| !s.is_empty()) {
+                for tok in extra.split_whitespace() {
+                    argv.push(tok.to_string());
+                }
+            }
+            let mut merged_env = env_vars.clone();
+            merged_env.insert(
+                "STEAM_COMPAT_DATA_PATH".to_string(),
+                compat_data_path.to_string_lossy().into_owned(),
+            );
+            merged_env.insert(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_string(),
+                steam_client_path.to_string_lossy().into_owned(),
+            );
+            merged_env.insert("SteamAppId".to_string(), app_id.clone());
+            merged_env.insert("SteamGameId".to_string(), app_id.clone());
+            if !merged_env
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("WINEDLLOVERRIDES"))
+            {
+                merged_env.insert("WINEDLLOVERRIDES".to_string(), "winhttp=n,b".to_string());
+            }
+            let child = Command::new(&program)
+                .args(&argv)
+                .current_dir(cwd)
+                .envs(&merged_env)
+                .spawn()
+                .with_context(|| {
+                    format!(
+                        "launching {} via Proton ({})",
+                        exe.display(),
+                        proton.display()
+                    )
+                })?;
             Ok(Some(child.id()))
         }
     }
@@ -855,6 +957,9 @@ pub fn spawn_game_watcher(
                 },
             );
         } else {
+            if game.plugin_id.eq_ignore_ascii_case("raft") {
+                games::rml_tools::clear_rml_bypass(Path::new(&game.install_path));
+            }
             set_and_emit_state(&app, &launch_states, GameLaunchState::idle(game.id));
         }
     });
@@ -1163,6 +1268,8 @@ mod tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: None,
             ignored_requirements: Vec::new(),

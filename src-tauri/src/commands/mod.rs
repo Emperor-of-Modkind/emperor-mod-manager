@@ -21,6 +21,7 @@ use crate::{
     games::{self, GamePlugin},
     migration,
     modio_api::{self, ModioClient, ModioFileInfo, ModioModDetail},
+    raftmodding::{self, RaftModdingClient, RmMod, RmModDetail},
     mods::{
         self,
         fomod::{self, FomodInstallerView, FomodSelection},
@@ -89,6 +90,19 @@ pub enum DownloadResumeSource {
         version: Option<String>,
         name_id: String,
     },
+    Steam {
+        game_id: String,
+        app_id: u32,
+        published_file_id: u64,
+        name: String,
+    },
+    Raftmodding {
+        game_id: String,
+        mod_slug: String,
+        version_id: Option<u64>,
+        name: String,
+        version: Option<String>,
+    },
 }
 
 pub struct DownloadJob {
@@ -100,6 +114,7 @@ pub struct DownloadJob {
 }
 
 const TS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const RM_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MODIO_SEARCH_TTL: Duration = Duration::from_secs(5 * 60);
 const MODIO_SEARCH_CACHE_CAP: usize = 64;
 
@@ -191,6 +206,18 @@ pub struct AppState {
     pub remote_host: Arc<crate::remote::host::RemoteHostService>,
     /// Optional Steam Web API key (stored in keyring / encrypted secret store).
     pub steam_api_key: Mutex<Option<String>>,
+    /// Serializes concurrent `steamcmd` downloads so SteamCMD's lock/cache never collides.
+    pub steamcmd_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Active cancellation flag for an in-progress SteamCMD login/test session.
+    pub steamcmd_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// Session cache of `steam_app_id -> has_workshop` checks (keyless Store appdetails / local acf).
+    pub steam_workshop_support_cache: Mutex<HashMap<u32, bool>>,
+    /// Managed game IDs already checked by `backfill_steam_workshop_catalogs` this session.
+    pub steam_workshop_backfilled: Mutex<HashSet<String>>,
+    /// Cached RaftModding full mod list (`GET /api/v1/mods`).
+    pub raftmodding_cache: Mutex<Option<(Instant, Arc<Vec<RmMod>>)>>,
+    /// Serializes concurrent RaftModding index fetches.
+    pub raftmodding_load_gate: Arc<tokio::sync::Mutex<()>>,
     /// Cached uninstalled launcher library sections from the latest scan.
     pub library_sections: Mutex<Vec<detection::libraries::LibrarySection>>,
     /// Active Heroic CLI install jobs keyed by job_id -> cancel flag.
@@ -219,6 +246,15 @@ pub enum DownloadPageTarget {
         game_id: String,
         modio_game_id: u32,
         modio_mod_id: u64,
+    },
+    Steam {
+        game_id: String,
+        steam_app_id: u32,
+        steam_published_file_id: u64,
+    },
+    Raftmodding {
+        game_id: String,
+        raftmodding_mod_id: String,
     },
 }
 
@@ -392,6 +428,12 @@ impl AppState {
             p2p,
             remote_host,
             steam_api_key: Mutex::new(steam_api_key),
+            steamcmd_lock: Arc::new(tokio::sync::Mutex::new(())),
+            steamcmd_login_cancel: Arc::new(Mutex::new(None)),
+            steam_workshop_support_cache: Mutex::new(HashMap::new()),
+            steam_workshop_backfilled: Mutex::new(HashSet::new()),
+            raftmodding_cache: Mutex::new(None),
+            raftmodding_load_gate: Arc::new(tokio::sync::Mutex::new(())),
             library_sections: Mutex::new(Vec::new()),
             launcher_install_jobs: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -414,6 +456,16 @@ impl AppState {
             .map_err(|e| e.to_string())?
             .insert(domain.to_string(), info.clone());
         Ok(info)
+    }
+
+    pub fn steam_workshop_client(&self) -> Result<crate::steam_workshop::SteamWorkshopClient, String> {
+        let key = self
+            .steam_api_key
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone();
+        crate::steam_workshop::SteamWorkshopClient::new(key, Some(Arc::clone(&self.rate_limit)))
+            .map_err(|e| e.to_string())
     }
 
     pub fn modio_client(&self) -> Result<Arc<ModioClient>, String> {
@@ -574,6 +626,32 @@ fn modio_page(game_id: &str, modio_game_id: u32, modio_mod_id: u64) -> Option<Do
     })
 }
 
+fn raftmodding_page(game_id: &str, raftmodding_mod_id: &str) -> Option<DownloadPageTarget> {
+    let slug = raftmodding_mod_id.trim();
+    if game_id.is_empty() || slug.is_empty() {
+        return None;
+    }
+    Some(DownloadPageTarget::Raftmodding {
+        game_id: game_id.to_string(),
+        raftmodding_mod_id: slug.to_string(),
+    })
+}
+
+fn steam_page(
+    game_id: &str,
+    steam_app_id: u32,
+    steam_published_file_id: u64,
+) -> Option<DownloadPageTarget> {
+    if game_id.is_empty() || steam_app_id == 0 || steam_published_file_id == 0 {
+        return None;
+    }
+    Some(DownloadPageTarget::Steam {
+        game_id: game_id.to_string(),
+        steam_app_id,
+        steam_published_file_id,
+    })
+}
+
 /// Keep every in-progress row, plus the newest `limit` finished rows.
 /// The vec is newest-first.
 fn trim_finished_downloads(downloads: &mut Vec<DownloadItem>, limit: usize) {
@@ -600,7 +678,10 @@ fn now_unix_secs() -> u64 {
 
 fn is_restart_source_still_valid(source: &DownloadResumeSource, now_unix: u64) -> bool {
     match source {
-        DownloadResumeSource::Thunderstore { .. } | DownloadResumeSource::Modio { .. } => true,
+        DownloadResumeSource::Thunderstore { .. }
+        | DownloadResumeSource::Modio { .. }
+        | DownloadResumeSource::Steam { .. }
+        | DownloadResumeSource::Raftmodding { .. } => true,
         DownloadResumeSource::Api { nxm_expires, .. } => {
             nxm_expires.map_or(true, |exp| exp > now_unix)
         }
@@ -1449,12 +1530,13 @@ pub async fn scan_launcher_libraries(
         .map_err(|e| e.to_string())?
         .clone()
         .unwrap_or_default();
-    let (managed, steam_id_override, sync_enabled) = {
+    let (managed, steam_id_override, sync_enabled, overrides) = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
         (
             cfg.managed_games.clone(),
             cfg.steam_id_override.clone(),
             cfg.steam_library_sync_enabled,
+            cfg.library_game_overrides.clone(),
         )
     };
     let api_key = state
@@ -1472,6 +1554,7 @@ pub async fn scan_launcher_libraries(
 
     let mut sections =
         detection::libraries::scan_all_libraries(&cache_dir, &detected, &managed, opts).await;
+    detection::libraries::apply_user_overrides(&mut sections, &overrides);
     let covers_dir = state.paths.cache_dir.join("covers");
     detection::apply_cached_catalog_covers_to_libraries(&mut sections, &covers_dir);
 
@@ -1546,6 +1629,47 @@ pub fn cancel_launcher_install(
 }
 
 #[tauri::command]
+pub fn set_library_game_override(
+    state: State<'_, AppState>,
+    game_id: String,
+    favorite: Option<bool>,
+    hidden: Option<bool>,
+) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let entry = cfg
+            .library_game_overrides
+            .entry(game_id.clone())
+            .or_default();
+        if let Some(fav) = favorite {
+            entry.favorite = Some(fav);
+        }
+        if let Some(hid) = hidden {
+            entry.hidden = Some(hid);
+        }
+        if entry.favorite.is_none() && entry.hidden.is_none() {
+            cfg.library_game_overrides.remove(&game_id);
+        }
+        config::save_config(&state.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut sections) = state.library_sections.lock() {
+        for sec in sections.iter_mut() {
+            for game in sec.games.iter_mut() {
+                if game.id == game_id {
+                    if let Some(fav) = favorite {
+                        game.is_favorite = fav;
+                    }
+                    if let Some(hid) = hidden {
+                        game.is_hidden = hid;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_steam_sync_status(state: State<'_, AppState>) -> Result<SteamSyncStatus, String> {
     build_steam_sync_status(&state)
 }
@@ -1588,6 +1712,10 @@ pub struct CatalogCoverRequest {
     nexus_domain: Option<String>,
     #[serde(default)]
     modio_game_id: Option<u32>,
+    #[serde(default)]
+    steam_workshop_app_id: Option<u32>,
+    #[serde(default)]
+    raftmodding_enabled: bool,
     #[serde(default)]
     icon_path: Option<String>,
 }
@@ -1639,7 +1767,27 @@ async fn download_catalog_poster(http: &reqwest::Client, url: &str) -> PosterFet
     PosterFetch::Ok(bytes.to_vec())
 }
 
-/// Fill posters from Nexus, then mod.io, for games that still have no local cover.
+async fn download_catalog_poster_any(
+    http: &reqwest::Client,
+    urls: &[String],
+) -> (String, PosterFetch) {
+    let mut saw_transient = false;
+    let first_url = urls.first().cloned().unwrap_or_default();
+    for url in urls {
+        match download_catalog_poster(http, url).await {
+            PosterFetch::Ok(bytes) => return (url.clone(), PosterFetch::Ok(bytes)),
+            PosterFetch::Missing => {}
+            PosterFetch::TransientError => saw_transient = true,
+        }
+    }
+    if saw_transient {
+        (first_url, PosterFetch::TransientError)
+    } else {
+        (first_url, PosterFetch::Missing)
+    }
+}
+
+/// Fill posters from Nexus, Steam, then mod.io, for games that still have no local cover.
 /// Only ids already stored on the game are used — titles are not fuzzy-matched.
 /// Resolved posters are cached on disk under `cache_dir/covers/` across scans and restarts.
 #[tauri::command]
@@ -1659,7 +1807,13 @@ pub async fn resolve_catalog_covers(
     let mut hits = Vec::new();
     let mut misses = Vec::new();
     for request in &requests {
-        match cache.lookup(request.nexus_domain.as_deref(), request.modio_game_id, now) {
+        match cache.lookup(
+            request.nexus_domain.as_deref(),
+            request.modio_game_id,
+            request.steam_workshop_app_id,
+            request.raftmodding_enabled,
+            now,
+        ) {
             detection::CacheLookup::Hit(entry) => {
                 if let Some(cover_path) = entry.cover_path {
                     let cover_url = entry.cover_url.unwrap_or_default();
@@ -1699,9 +1853,11 @@ pub async fn resolve_catalog_covers(
 
         let mut modio_ids = Vec::new();
         for request in &misses {
-            if detection::catalog_cover_url(request.nexus_domain.as_deref(), &nexus_ids, None)
-                .is_none()
-            {
+            let has_nexus =
+                detection::catalog_cover_url(request.nexus_domain.as_deref(), &nexus_ids, None)
+                    .is_some();
+            let has_steam = request.steam_workshop_app_id.is_some_and(|id| id > 0);
+            if !has_nexus && !has_steam {
                 if let Some(id) = request.modio_game_id.filter(|id| *id > 0) {
                     modio_ids.push(id);
                 }
@@ -1714,46 +1870,70 @@ pub async fn resolve_catalog_covers(
         struct ResolvedMiss<'a> {
             request: &'a CatalogCoverRequest,
             cache_key: String,
-            url: String,
+            fallback_url: String,
             title: Option<String>,
         }
 
         let mut resolved_misses = Vec::new();
-        let mut unique_downloads: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut unique_downloads: HashMap<String, (Vec<String>, Option<String>)> = HashMap::new();
         for request in misses {
-            let modio_hit = request.modio_game_id.and_then(|id| logos.get(&id));
-            let logo = modio_hit.map(|hit| hit.url.as_str());
-            let Some(url) =
-                detection::catalog_cover_url(request.nexus_domain.as_deref(), &nexus_ids, logo)
-            else {
-                continue;
-            };
+            let nexus_url =
+                detection::catalog_cover_url(request.nexus_domain.as_deref(), &nexus_ids, None);
             let nexus_key = request
                 .nexus_domain
                 .as_deref()
                 .map(|d| d.trim().to_ascii_lowercase())
                 .filter(|d| nexus_ids.contains_key(d));
-            let cache_key = if let Some(ref d) = nexus_key {
-                detection::nexus_cache_key(d).unwrap_or_default()
-            } else if let Some(id) = request.modio_game_id.filter(|id| *id > 0) {
-                detection::modio_cache_key(id).unwrap_or_default()
+            let (cache_key, urls, title) = if let (Some(url), Some(ref d)) = (nexus_url, nexus_key)
+            {
+                let Some(key) = detection::nexus_cache_key(d) else {
+                    continue;
+                };
+                (key, vec![url], nexus_titles.get(d).cloned())
+            } else if let Some(app_id) = request.steam_workshop_app_id.filter(|&id| id > 0) {
+                let Some(key) = detection::steam_cache_key(app_id) else {
+                    continue;
+                };
+                let urls = detection::steam_poster_urls(app_id);
+                if urls.is_empty() {
+                    continue;
+                }
+                (key, urls, None)
+            } else if let Some(id) = request.modio_game_id.filter(|&id| id > 0) {
+                let Some(modio_hit) = logos.get(&id) else {
+                    continue;
+                };
+                let Some(url) =
+                    detection::catalog_cover_url(None, &nexus_ids, Some(modio_hit.url.as_str()))
+                else {
+                    continue;
+                };
+                let Some(key) = detection::modio_cache_key(id) else {
+                    continue;
+                };
+                let title = {
+                    let t = modio_hit.name.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                (key, vec![url], title)
+            } else if request.raftmodding_enabled {
+                let key = detection::raftmodding_cache_key();
+                let urls = detection::steam_poster_urls(detection::RAFT_STEAM_APP_ID);
+                if urls.is_empty() {
+                    continue;
+                }
+                (key, urls, Some("Raft".to_string()))
             } else {
                 continue;
             };
-            let title = nexus_key
-                .and_then(|d| nexus_titles.get(&d).cloned())
-                .or_else(|| {
-                    modio_hit
-                        .map(|hit| hit.name.trim().to_string())
-                        .filter(|name| !name.is_empty())
-                });
+            let fallback_url = urls.first().cloned().unwrap_or_default();
             unique_downloads
                 .entry(cache_key.clone())
-                .or_insert_with(|| (url.clone(), title.clone()));
+                .or_insert_with(|| (urls, title.clone()));
             resolved_misses.push(ResolvedMiss {
                 request,
                 cache_key,
-                url,
+                fallback_url,
                 title,
             });
         }
@@ -1762,10 +1942,10 @@ pub async fn resolve_catalog_covers(
         let http = state.cdn_http.clone();
         let fetched: Vec<(String, String, Option<String>, PosterFetch)> =
             stream::iter(unique_downloads.into_iter().map(
-                |(cache_key, (url, title))| {
+                |(cache_key, (urls, title))| {
                     let http = http.clone();
                     async move {
-                        let res = download_catalog_poster(&http, &url).await;
+                        let (url, res) = download_catalog_poster_any(&http, &urls).await;
                         (cache_key, url, title, res)
                     }
                 },
@@ -1774,7 +1954,7 @@ pub async fn resolve_catalog_covers(
             .collect()
             .await;
 
-        let mut cached_paths: HashMap<String, Option<String>> = HashMap::new();
+        let mut cached_paths: HashMap<String, (String, Option<String>)> = HashMap::new();
         let mut cache_dirty = false;
         for (cache_key, url, title, res) in fetched {
             match res {
@@ -1785,18 +1965,18 @@ pub async fn resolve_catalog_covers(
                                 cache_key.clone(),
                                 detection::CachedCatalogCover {
                                     cover_path: Some(path.clone()),
-                                    cover_url: Some(url),
+                                    cover_url: Some(url.clone()),
                                     title,
                                     fetched_at: now,
                                     missing: false,
                                 },
                             );
                             cache_dirty = true;
-                            cached_paths.insert(cache_key, Some(path));
+                            cached_paths.insert(cache_key, (url, Some(path)));
                         }
                         Err(e) => {
                             log::warn!("failed to write cached catalog poster {cache_key}: {e}");
-                            cached_paths.insert(cache_key, None);
+                            cached_paths.insert(cache_key, (url, None));
                         }
                     }
                 }
@@ -1812,10 +1992,10 @@ pub async fn resolve_catalog_covers(
                         },
                     );
                     cache_dirty = true;
-                    cached_paths.insert(cache_key, None);
+                    cached_paths.insert(cache_key, (url, None));
                 }
                 PosterFetch::TransientError => {
-                    cached_paths.insert(cache_key, None);
+                    cached_paths.insert(cache_key, (url, None));
                 }
             }
         }
@@ -1826,13 +2006,20 @@ pub async fn resolve_catalog_covers(
         }
 
         for miss in resolved_misses {
-            let Some(cover_path) = cached_paths.get(&miss.cache_key).cloned() else {
+            let Some((resolved_url, cover_path)) = cached_paths.get(&miss.cache_key).cloned()
+            else {
                 continue;
             };
             // Skip negative-cached 404/410 responses (not present in cached_paths as Some, and
             // recorded as missing in cache). Transient errors still fall back to cover_url.
             let is_missing = matches!(
-                cache.lookup(miss.request.nexus_domain.as_deref(), miss.request.modio_game_id, now),
+                cache.lookup(
+                    miss.request.nexus_domain.as_deref(),
+                    miss.request.modio_game_id,
+                    miss.request.steam_workshop_app_id,
+                    miss.request.raftmodding_enabled,
+                    now,
+                ),
                 detection::CacheLookup::Negative
             );
             if is_missing {
@@ -1840,7 +2027,11 @@ pub async fn resolve_catalog_covers(
             }
             hits.push(CatalogCoverHit {
                 id: miss.request.id.clone(),
-                cover_url: miss.url,
+                cover_url: if resolved_url.is_empty() {
+                    miss.fallback_url
+                } else {
+                    resolved_url
+                },
                 cover_path,
                 title: miss.title,
             });
@@ -1941,6 +2132,21 @@ fn share_mod_metadata_key(m: &share::ShareModEntry) -> Option<String> {
             }
             Some(format!("modio:{game_id}:{mod_id}"))
         }
+        share::ShareModSource::Steam => {
+            let app_id = m.game_id?;
+            let pub_id = m.mod_id?;
+            if app_id == 0 || pub_id == 0 {
+                return None;
+            }
+            Some(format!("steam:{app_id}:{pub_id}"))
+        }
+        share::ShareModSource::Raftmodding => {
+            let slug = m.name.as_deref()?.trim();
+            if slug.is_empty() {
+                return None;
+            }
+            Some(format!("raftmodding:{}", slug.to_ascii_lowercase()))
+        }
     }
 }
 
@@ -1960,6 +2166,8 @@ pub async fn resolve_share_mod_metadata(
     let mut nexus_reqs: Vec<(String, String, u64)> = Vec::new();
     let mut ts_by_community: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut modio_reqs: Vec<(String, u32, u64)> = Vec::new();
+    let mut steam_reqs: Vec<(String, u64)> = Vec::new();
+    let mut rm_reqs: Vec<(String, String)> = Vec::new();
 
     for m in &mods {
         let Some(key) = share_mod_metadata_key(m) else {
@@ -1991,10 +2199,63 @@ pub async fn resolve_share_mod_metadata(
                     modio_reqs.push((key, game_id, mod_id));
                 }
             }
+            share::ShareModSource::Steam => {
+                if let Some(pub_id) = m.mod_id {
+                    steam_reqs.push((key, pub_id));
+                }
+            }
+            share::ShareModSource::Raftmodding => {
+                if let Some(slug) = m.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    rm_reqs.push((key, slug.to_string()));
+                }
+            }
         }
     }
 
     let mut hits = Vec::new();
+
+    if !rm_reqs.is_empty() {
+        if let Ok(all_mods) = get_raftmodding_mods_cached(&state).await {
+            for (key, slug) in rm_reqs {
+                if let Some(rm) = all_mods.iter().find(|m| m.id.eq_ignore_ascii_case(&slug)) {
+                    let author = rm.author.trim();
+                    let summary = rm.description.trim();
+                    hits.push(ShareModMetadataHit {
+                        key,
+                        picture_url: rm.picture_url(),
+                        author: (!author.is_empty()).then(|| author.to_string()),
+                        summary: (!summary.is_empty()).then(|| summary.to_string()),
+                        downloads: Some(rm.total_downloads()),
+                        endorsements: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !steam_reqs.is_empty() {
+        let ids: Vec<u64> = steam_reqs.iter().map(|(_, id)| *id).collect();
+        if let Ok(client) = state.steam_workshop_client() {
+            if let Ok(details) = client.get_published_file_details(&ids).await {
+                let by_id: HashMap<u64, _> = details
+                    .into_iter()
+                    .map(|d| (d.published_file_id, d))
+                    .collect();
+                for (key, pub_id) in steam_reqs {
+                    if let Some(d) = by_id.get(&pub_id) {
+                        hits.push(ShareModMetadataHit {
+                            key,
+                            picture_url: d.preview_url.clone(),
+                            author: d.author.clone(),
+                            summary: d.short_description.clone(),
+                            downloads: Some(d.subscriptions),
+                            endorsements: Some(d.favorited),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     for (community, items) in ts_by_community {
         if let Ok(packages) = load_ts_packages_cached(&state, &community).await {
@@ -2157,6 +2418,8 @@ pub fn manage_game(
     project_name: Option<String>,
     thunderstore_community: Option<String>,
     modio_game_id: Option<u32>,
+    steam_workshop_app_id: Option<u32>,
+    raftmodding_enabled: Option<bool>,
 ) -> Result<ManagedGame, String> {
     if install_path.is_empty() {
         return Err("Install path is required".into());
@@ -2178,13 +2441,32 @@ pub fn manage_game(
     let modio_id = modio_game_id
         .filter(|&id| id > 0)
         .or_else(|| modio_api::seed_modio_game_id(&plugin_id));
+    let steam_app_id = steam_workshop_app_id.filter(|&id| id > 0).or_else(|| {
+        let app_id = crate::tools::executables::steam_app_id_from_install(&install_path)
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&id| id > 0)?;
+        if crate::tools::executables::local_workshop_acf_exists(&install_path, app_id) {
+            return Some(app_id);
+        }
+        let cached_yes = state
+            .steam_workshop_support_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&app_id).copied())
+            .unwrap_or(false);
+        cached_yes.then_some(app_id)
+    });
+    let rm_enabled = raftmodding_enabled
+        .unwrap_or_else(|| games::raftmodding_enabled_for_plugin(&plugin_id));
     if domain.is_empty()
         && ts_community.is_none()
         && modio_id.is_none()
+        && steam_app_id.is_none()
+        && !rm_enabled
         && matches!(plugin_id.as_str(), "unreal" | "bepinex")
     {
         return Err(
-            "Enter a Nexus Mods domain, Thunderstore community, and/or mod.io game ID.".into(),
+            "Enter a Nexus Mods domain, Thunderstore community, mod.io game ID, and/or Steam Workshop App ID.".into(),
         );
     }
     if plugin_id == "unreal" {
@@ -2227,6 +2509,8 @@ pub fn manage_game(
         project_name,
         thunderstore_community: ts_community,
         modio_game_id: modio_id,
+        steam_workshop_app_id: steam_app_id,
+        raftmodding_enabled: rm_enabled,
         tool_overrides: None,
         game_version: None,
         ignored_requirements: Vec::new(),
@@ -2270,6 +2554,8 @@ pub fn update_managed_game(
     project_name: Option<String>,
     thunderstore_community: Option<String>,
     modio_game_id: Option<u32>,
+    steam_workshop_app_id: Option<u32>,
+    raftmodding_enabled: Option<bool>,
 ) -> Result<ManagedGame, String> {
     let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
     let game = cfg
@@ -2291,12 +2577,20 @@ pub fn update_managed_game(
     if let Some(mid) = modio_game_id {
         game.modio_game_id = if mid == 0 { None } else { Some(mid) };
     }
+    if let Some(app_id) = steam_workshop_app_id {
+        game.steam_workshop_app_id = if app_id == 0 { None } else { Some(app_id) };
+    }
+    if let Some(rm) = raftmodding_enabled {
+        game.raftmodding_enabled = rm;
+    }
     if game.nexus_domain.is_empty()
         && game.thunderstore_community.is_none()
         && game.modio_game_id.is_none()
+        && game.steam_workshop_app_id.is_none()
+        && !game.raftmodding_enabled
     {
         return Err(
-            "Game needs a Nexus Mods domain, Thunderstore community, and/or mod.io game ID.".into(),
+            "Game needs a Nexus Mods domain, Thunderstore community, mod.io game ID, Steam Workshop App ID, or RaftModding enabled.".into(),
         );
     }
     let managed = game.clone();
@@ -2450,6 +2744,12 @@ pub struct CatalogSuggestion {
     pub modio_game_id: Option<u32>,
     pub modio_name: Option<String>,
     #[serde(default)]
+    pub steam_workshop_app_id: Option<u32>,
+    #[serde(default)]
+    pub steam_workshop_name: Option<String>,
+    #[serde(default)]
+    pub raftmodding_enabled: bool,
+    #[serde(default)]
     pub nexus_candidates: Vec<CatalogCandidate>,
     #[serde(default)]
     pub thunderstore_candidates: Vec<CatalogCandidate>,
@@ -2463,6 +2763,8 @@ pub struct CatalogSuggestion {
 pub struct CatalogSuggestRequest {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub install_path: Option<String>,
 }
 
 const CATALOG_MATCH_MIN_SCORE: u32 = 50;
@@ -2478,6 +2780,9 @@ fn empty_catalog_suggestion() -> CatalogSuggestion {
         thunderstore_name: None,
         modio_game_id: None,
         modio_name: None,
+        steam_workshop_app_id: None,
+        steam_workshop_name: None,
+        raftmodding_enabled: false,
         nexus_candidates: Vec::new(),
         thunderstore_candidates: Vec::new(),
         modio_candidates: Vec::new(),
@@ -2833,10 +3138,112 @@ fn rank_catalog_matches<T>(
     scored
 }
 
+async fn check_steam_app_has_workshop(
+    state: &AppState,
+    app_id: u32,
+    install_path: Option<&str>,
+) -> bool {
+    if app_id == 0 {
+        return false;
+    }
+    if let Some(path) = install_path {
+        if crate::tools::executables::local_workshop_acf_exists(path, app_id) {
+            if let Ok(mut cache) = state.steam_workshop_support_cache.lock() {
+                cache.insert(app_id, true);
+            }
+            return true;
+        }
+    }
+    if let Ok(cache) = state.steam_workshop_support_cache.lock() {
+        if let Some(&cached) = cache.get(&app_id) {
+            return cached;
+        }
+    }
+    let has_ws = match state.steam_workshop_client() {
+        Ok(client) => client.app_has_workshop_keyless(app_id).await.unwrap_or(false),
+        Err(_) => false,
+    };
+    if let Ok(mut cache) = state.steam_workshop_support_cache.lock() {
+        cache.insert(app_id, has_ws);
+    }
+    has_ws
+}
+
+async fn resolve_steam_workshop_for_game(
+    state: &AppState,
+    title: &str,
+    install_path: Option<&str>,
+) -> Option<(u32, String)> {
+    let local_app_id = install_path
+        .and_then(crate::tools::executables::steam_app_id_from_install)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&id| id > 0);
+    if let Some(app_id) = local_app_id {
+        if check_steam_app_has_workshop(state, app_id, install_path).await {
+            return Some((app_id, title.trim().to_string()));
+        }
+        return None;
+    }
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(client) = state.steam_workshop_client() else {
+        return None;
+    };
+    let candidates = client.search_store_app(trimmed).await.unwrap_or_default();
+    let best = candidates
+        .into_iter()
+        .map(|(app_id, name)| {
+            let score = catalog_match_score(trimmed, &name, &app_id.to_string());
+            (app_id, name, score)
+        })
+        .filter(|(_, _, score)| *score >= 90)
+        .max_by_key(|(_, name, score)| (*score, std::cmp::Reverse(name.len())));
+    let (app_id, name, _) = best?;
+    if check_steam_app_has_workshop(state, app_id, install_path).await {
+        Some((app_id, name))
+    } else {
+        None
+    }
+}
+
+async fn enrich_steam_workshop_suggestion(
+    state: &AppState,
+    title: &str,
+    install_path: Option<&str>,
+    suggestion: &mut CatalogSuggestion,
+) {
+    if let Some((app_id, name)) = resolve_steam_workshop_for_game(state, title, install_path).await
+    {
+        suggestion.steam_workshop_app_id = Some(app_id);
+        if !name.is_empty() {
+            suggestion.steam_workshop_name = Some(name);
+        }
+    }
+}
+
+fn enrich_raftmodding_suggestion(
+    title: &str,
+    install_path: Option<&str>,
+    suggestion: &mut CatalogSuggestion,
+) {
+    let plugin_match = games::match_plugin(title, install_path)
+        .is_some_and(|info| games::raftmodding_enabled_for_plugin(info.id));
+    let app_id_match = install_path
+        .and_then(crate::tools::executables::steam_app_id_from_install)
+        .and_then(|s| s.parse::<u32>().ok())
+        == Some(detection::RAFT_STEAM_APP_ID);
+    if plugin_match || app_id_match {
+        suggestion.raftmodding_enabled = true;
+    }
+}
+
 #[tauri::command]
 pub async fn suggest_catalog_ids(
     state: State<'_, AppState>,
     title: String,
+    install_path: Option<String>,
 ) -> Result<CatalogSuggestion, String> {
     let title = title.trim().to_string();
     if title.is_empty() {
@@ -2846,6 +3253,9 @@ pub async fn suggest_catalog_ids(
     let ts_communities = load_ts_communities_cached(&state).await?;
     let mut suggestion = match_catalog_lists(&title, &nexus_games, &ts_communities);
     enrich_modio_suggestion(&state, &title, &mut suggestion).await;
+    enrich_steam_workshop_suggestion(&state, &title, install_path.as_deref(), &mut suggestion)
+        .await;
+    enrich_raftmodding_suggestion(&title, install_path.as_deref(), &mut suggestion);
     Ok(suggestion)
 }
 
@@ -2875,9 +3285,73 @@ pub async fn suggest_catalog_ids_batch(
         if has_modio {
             enrich_modio_suggestion(&state, &req.title, &mut suggestion).await;
         }
+        enrich_steam_workshop_suggestion(
+            &state,
+            &req.title,
+            req.install_path.as_deref(),
+            &mut suggestion,
+        )
+        .await;
+        enrich_raftmodding_suggestion(&req.title, req.install_path.as_deref(), &mut suggestion);
         out.insert(id, suggestion);
     }
     Ok(out)
+}
+
+/// Auto-discover and backfill `steam_workshop_app_id` for already-managed games
+/// that have not yet been checked this session.
+#[tauri::command]
+pub async fn backfill_steam_workshop_catalogs(
+    state: State<'_, AppState>,
+) -> Result<Vec<ManagedGame>, String> {
+    let candidates: Vec<(String, String, String)> = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let checked = state
+            .steam_workshop_backfilled
+            .lock()
+            .map_err(|e| e.to_string())?;
+        cfg.managed_games
+            .iter()
+            .filter(|g| g.steam_workshop_app_id.is_none() && !checked.contains(&g.id))
+            .map(|g| (g.id.clone(), g.title.clone(), g.install_path.clone()))
+            .collect()
+    };
+
+    if candidates.is_empty() {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        return Ok(cfg.managed_games.clone());
+    }
+
+    let mut discovered: HashMap<String, u32> = HashMap::new();
+    let mut checked_ids: Vec<String> = Vec::with_capacity(candidates.len());
+    for (id, title, install_path) in candidates {
+        checked_ids.push(id.clone());
+        let path_opt = (!install_path.trim().is_empty()).then_some(install_path.as_str());
+        if let Some((app_id, _)) = resolve_steam_workshop_for_game(&state, &title, path_opt).await {
+            discovered.insert(id, app_id);
+        }
+    }
+
+    if let Ok(mut checked) = state.steam_workshop_backfilled.lock() {
+        for id in checked_ids {
+            checked.insert(id);
+        }
+    }
+
+    let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+    let mut changed = false;
+    for game in &mut cfg.managed_games {
+        if game.steam_workshop_app_id.is_none() {
+            if let Some(&app_id) = discovered.get(&game.id) {
+                game.steam_workshop_app_id = Some(app_id);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        config::save_config(&state.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+    Ok(cfg.managed_games.clone())
 }
 
 #[tauri::command]
@@ -3490,6 +3964,13 @@ pub struct CatalogHit {
     pub modio_game_id: Option<u32>,
     pub modio_mod_id: Option<u64>,
     pub profile_url: Option<String>,
+    // Steam Workshop
+    pub steam_app_id: Option<u32>,
+    pub steam_published_file_id: Option<u64>,
+    pub steam_time_updated: Option<u64>,
+    pub steam_file_size: Option<u64>,
+    // RaftModding
+    pub raftmodding_mod_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3501,6 +3982,8 @@ pub struct CatalogSearchPage {
     pub nexus_available: bool,
     pub thunderstore_available: bool,
     pub modio_available: bool,
+    pub steam_available: bool,
+    pub raftmodding_available: bool,
 }
 
 fn catalog_from_nexus(hit: nexus::ModSearchHit) -> CatalogHit {
@@ -3527,6 +4010,11 @@ fn catalog_from_nexus(hit: nexus::ModSearchHit) -> CatalogHit {
         modio_game_id: None,
         modio_mod_id: None,
         profile_url: None,
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: None,
     }
 }
 
@@ -3557,6 +4045,11 @@ fn catalog_from_browse(community: &str, pkg: &thunderstore::TsBrowsePackage) -> 
         modio_game_id: None,
         modio_mod_id: None,
         profile_url: None,
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: None,
     }
 }
 
@@ -3584,6 +4077,108 @@ fn catalog_from_modio(hit: modio_api::ModioModHit) -> CatalogHit {
         modio_game_id: Some(hit.game_id),
         modio_mod_id: Some(hit.mod_id),
         profile_url: Some(hit.profile_url),
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: None,
+    }
+}
+
+fn catalog_from_steam(item: crate::steam_workshop::SteamWorkshopItem) -> CatalogHit {
+    CatalogHit {
+        source: "steam".into(),
+        id: format!("steam:{}:{}", item.app_id, item.published_file_id),
+        name: item.title,
+        summary: item.short_description,
+        picture_url: item.preview_url,
+        author: item.author,
+        downloads: Some(item.subscriptions),
+        endorsements: Some(item.favorited),
+        category: item.tags.first().cloned(),
+        tags: item.tags,
+        mod_id: None,
+        domain_name: None,
+        community: None,
+        namespace: None,
+        package_name: None,
+        full_name: None,
+        package_url: None,
+        rating_score: None,
+        latest_version: crate::steam_workshop::format_timestamp_version(item.time_updated),
+        modio_game_id: None,
+        modio_mod_id: None,
+        profile_url: Some(item.workshop_url),
+        steam_app_id: Some(item.app_id),
+        steam_published_file_id: Some(item.published_file_id),
+        steam_time_updated: Some(item.time_updated),
+        steam_file_size: Some(item.file_size),
+        raftmodding_mod_id: None,
+    }
+}
+
+fn catalog_from_raftmodding(m: &RmMod) -> CatalogHit {
+    CatalogHit {
+        source: "raftmodding".into(),
+        id: format!("raftmodding:{}", m.id),
+        name: m.title.clone(),
+        summary: (!m.description.trim().is_empty()).then(|| m.description.clone()),
+        picture_url: m.picture_url(),
+        author: (!m.author.trim().is_empty()).then(|| m.author.clone()),
+        downloads: Some(m.total_downloads()),
+        endorsements: None,
+        category: (!m.category.trim().is_empty()).then(|| m.category.clone()),
+        tags: if m.category.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![m.category.clone()]
+        },
+        mod_id: None,
+        domain_name: None,
+        community: None,
+        namespace: None,
+        package_name: None,
+        full_name: Some(m.id.clone()),
+        package_url: Some(m.mod_url()),
+        rating_score: None,
+        latest_version: m.latest_version().map(|v| v.version.clone()),
+        modio_game_id: None,
+        modio_mod_id: None,
+        profile_url: Some(m.mod_url()),
+        steam_app_id: None,
+        steam_published_file_id: None,
+        steam_time_updated: None,
+        steam_file_size: None,
+        raftmodding_mod_id: Some(m.id.clone()),
+    }
+}
+
+fn collection_hit_from_steam(item: crate::steam_workshop::SteamWorkshopItem) -> nexus::CollectionHit {
+    nexus::CollectionHit {
+        slug: item.published_file_id.to_string(),
+        name: item.title,
+        summary: item.short_description,
+        endorsements: Some(item.favorited),
+        total_downloads: Some(item.subscriptions),
+        domain_name: None,
+        revision_number: None,
+        tile_image_url: item.preview_url,
+        author: item.author,
+        category: item.tags.first().cloned(),
+        overall_rating: None,
+        overall_rating_count: None,
+        created_at: crate::steam_workshop::format_timestamp_version(item.time_created),
+        updated_at: crate::steam_workshop::format_timestamp_version(item.time_updated),
+        mod_count: (!item.children.is_empty()).then_some(item.children.len() as u64),
+        file_size: (item.file_size > 0).then_some(item.file_size),
+        source: "steam".into(),
+        id: format!("steam:collection:{}:{}", item.app_id, item.published_file_id),
+        community: None,
+        namespace: None,
+        package_name: None,
+        latest_version: crate::steam_workshop::format_timestamp_version(item.time_updated),
+        steam_app_id: Some(item.app_id),
+        steam_collection_id: Some(item.published_file_id),
     }
 }
 
@@ -3613,6 +4208,8 @@ fn catalog_source_unavailable_error(
     has_nexus: bool,
     has_ts: bool,
     has_modio: bool,
+    has_steam: bool,
+    has_raftmodding: bool,
     collections: bool,
 ) -> String {
     let mut configured = Vec::new();
@@ -3625,24 +4222,129 @@ fn catalog_source_unavailable_error(
     if has_modio && !collections {
         configured.push("mod.io");
     }
+    if has_steam {
+        configured.push("Steam Workshop");
+    }
+    if has_raftmodding && !collections {
+        configured.push("RaftModding");
+    }
     if configured.is_empty() {
         if collections {
-            return "Collections require a Nexus Mods domain or Thunderstore community for this game."
+            return "Collections require a Nexus Mods domain, Thunderstore community, or Steam Workshop App ID for this game."
                 .into();
         }
-        return "No catalog sources configured. Set a Nexus domain, Thunderstore community, and/or mod.io game ID."
+        return "No catalog sources configured. Set a Nexus domain, Thunderstore community, mod.io game ID, Steam Workshop App ID, and/or RaftModding."
             .into();
     }
     let filter_label = match filter {
         "nexus" => "Nexus",
         "thunderstore" => "Thunderstore",
         "modio" => "mod.io",
+        "steam" => "Steam Workshop",
+        "raftmodding" => "RaftModding",
         other => other,
     };
     let joined = configured.join(" / ");
     format!(
         "No results for the {filter_label} filter — this game only has {joined} configured. Switch source filter to All or {joined}."
     )
+}
+
+async fn get_raftmodding_mods_cached(state: &AppState) -> Result<Arc<Vec<RmMod>>, String> {
+    if let Ok(guard) = state.raftmodding_cache.lock() {
+        if let Some((fetched_at, mods)) = guard.as_ref() {
+            if fetched_at.elapsed() < RM_CACHE_TTL {
+                return Ok(Arc::clone(mods));
+            }
+        }
+    }
+    let _gate = state.raftmodding_load_gate.lock().await;
+    if let Ok(guard) = state.raftmodding_cache.lock() {
+        if let Some((fetched_at, mods)) = guard.as_ref() {
+            if fetched_at.elapsed() < RM_CACHE_TTL {
+                return Ok(Arc::clone(mods));
+            }
+        }
+    }
+    let client = RaftModdingClient::new().map_err(|e| e.to_string())?;
+    let mods = Arc::new(client.list_mods().await.map_err(|e| e.to_string())?);
+    if let Ok(mut guard) = state.raftmodding_cache.lock() {
+        *guard = Some((Instant::now(), Arc::clone(&mods)));
+    }
+    Ok(mods)
+}
+
+async fn search_raftmodding_catalog(
+    state: &AppState,
+    want_rm: bool,
+    query: &str,
+    sort: &str,
+    category: Option<&str>,
+    author: Option<&str>,
+    offset: usize,
+    count: usize,
+) -> (Vec<CatalogHit>, u32, bool) {
+    if !want_rm {
+        return (Vec::new(), 0, false);
+    }
+    match get_raftmodding_mods_cached(state).await {
+        Ok(mods) => {
+            let (page, total) =
+                raftmodding::filter_and_sort_mods(&mods, query, sort, category, author, offset, count);
+            let hits = page.into_iter().map(catalog_from_raftmodding).collect();
+            (hits, total as u32, true)
+        }
+        Err(e) => {
+            log::warn!("RaftModding catalog search failed: {e}");
+            (Vec::new(), 0, false)
+        }
+    }
+}
+
+async fn search_steam_catalog(
+    state: &AppState,
+    want_steam: bool,
+    steam_app_id: Option<u32>,
+    query: &str,
+    sort: &str,
+    tags_include: Vec<String>,
+    tags_exclude: Vec<String>,
+    offset: usize,
+    count: usize,
+) -> (Vec<CatalogHit>, u32, bool) {
+    if !want_steam {
+        return (Vec::new(), 0, false);
+    }
+    let Some(app_id) = steam_app_id.filter(|&id| id > 0) else {
+        return (Vec::new(), 0, false);
+    };
+    let Ok(client) = state.steam_workshop_client() else {
+        return (Vec::new(), 0, false);
+    };
+    if !client.has_api_key() {
+        return (Vec::new(), 0, false);
+    }
+    let page_num = ((offset / count.max(1)) as u32) + 1;
+    let opts = crate::steam_workshop::SteamWorkshopQueryOpts {
+        app_id,
+        query: query.to_string(),
+        sort: sort.to_string(),
+        tags_include,
+        tags_exclude,
+        collections_only: false,
+        page: page_num,
+        num_per_page: count as u32,
+    };
+    match client.query_files(&opts).await {
+        Ok(page) => {
+            let hits = page.items.into_iter().map(catalog_from_steam).collect();
+            (hits, page.total, true)
+        }
+        Err(e) => {
+            log::warn!("Steam Workshop search failed: {e}");
+            (Vec::new(), 0, false)
+        }
+    }
 }
 
 #[tauri::command]
@@ -3660,7 +4362,7 @@ pub async fn search_catalog(
     offset: Option<u32>,
     count: Option<u32>,
 ) -> Result<CatalogSearchPage, String> {
-    let (nexus_domain, ts_community, modio_game_id, adult) = {
+    let (nexus_domain, ts_community, modio_game_id, steam_app_id, rm_enabled, adult) = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
         let game = cfg
             .managed_games
@@ -3675,6 +4377,8 @@ pub async fn search_catalog(
             },
             game.thunderstore_community.clone(),
             game.modio_game_id,
+            game.steam_workshop_app_id.filter(|&id| id > 0),
+            game.raftmodding_enabled,
             cfg.adult_content,
         )
     };
@@ -3687,16 +4391,32 @@ pub async fn search_catalog(
         .map(|s| s.to_string());
     let want_nexus = (filter == "all" || filter == "nexus") && nexus_domain.is_some();
     let want_ts = (filter == "all" || filter == "thunderstore") && ts_community.is_some();
-    // mod.io has no reliable submitted-by filter in this client; skip when author is set.
+    // mod.io and Steam Workshop have no reliable username filter here; skip when author is set.
     let want_modio = (filter == "all" || filter == "modio")
         && modio_game_id.is_some()
         && author_filter.is_none();
-    if !want_nexus && !want_ts && !want_modio {
+    let want_steam = (filter == "all" || filter == "steam")
+        && steam_app_id.is_some()
+        && author_filter.is_none();
+    if filter == "steam" && want_steam {
+        if let Ok(client) = state.steam_workshop_client() {
+            if !client.has_api_key() {
+                return Err(
+                    "Steam Workshop search requires a Steam Web API key. Add a free key in Settings → Accounts → Steam Library Sync."
+                        .into(),
+                );
+            }
+        }
+    }
+    let want_rm = (filter == "all" || filter == "raftmodding") && rm_enabled;
+    if !want_nexus && !want_ts && !want_modio && !want_steam && !want_rm {
         return Err(catalog_source_unavailable_error(
             &filter,
             nexus_domain.is_some(),
             ts_community.is_some(),
             modio_game_id.is_some(),
+            steam_app_id.is_some(),
+            rm_enabled,
             false,
         ));
     }
@@ -3718,7 +4438,7 @@ pub async fn search_catalog(
         }
     });
 
-    let (nexus, ts, modio) = tokio::join!(
+    let (nexus, ts, modio, steam, rm) = tokio::join!(
         search_nexus_catalog(
             &state,
             want_nexus,
@@ -3753,13 +4473,39 @@ pub async fn search_catalog(
             offset,
             count,
         ),
+        search_steam_catalog(
+            &state,
+            want_steam,
+            steam_app_id,
+            &query,
+            &sort,
+            tags_include.clone().unwrap_or_default(),
+            tags_exclude.clone().unwrap_or_default(),
+            offset,
+            count,
+        ),
+        search_raftmodding_catalog(
+            &state,
+            want_rm,
+            &query,
+            &sort,
+            category.as_deref(),
+            author_filter.as_deref(),
+            offset,
+            count,
+        ),
     );
     let (nexus_hits, nexus_total, nexus_available) = nexus;
     let (ts_hits, ts_total, thunderstore_available) = ts?;
     let (modio_hits, modio_total, modio_available) = modio;
+    let (steam_hits, steam_total, steam_available) = steam;
+    let (rm_hits, rm_total, raftmodding_available) = rm;
 
     let items = if filter == "all" {
         let mut parts = Vec::new();
+        if want_rm {
+            parts.push(rm_hits);
+        }
         if want_nexus {
             parts.push(nexus_hits);
         }
@@ -3769,22 +4515,33 @@ pub async fn search_catalog(
         if want_modio {
             parts.push(modio_hits);
         }
+        if want_steam {
+            parts.push(steam_hits);
+        }
         interleave_catalog_many(parts)
     } else if filter == "thunderstore" {
         ts_hits
     } else if filter == "modio" {
         modio_hits
+    } else if filter == "steam" {
+        steam_hits
+    } else if filter == "raftmodding" {
+        rm_hits
     } else {
         nexus_hits
     };
 
     let total_count = nexus_total
         .saturating_add(ts_total)
-        .saturating_add(modio_total);
+        .saturating_add(modio_total)
+        .saturating_add(steam_total)
+        .saturating_add(rm_total);
     let has_more = !items.is_empty()
         && ((offset + count) < nexus_total as usize
             || (offset + count) < ts_total as usize
-            || (offset + count) < modio_total as usize);
+            || (offset + count) < modio_total as usize
+            || (offset + count) < steam_total as usize
+            || (offset + count) < rm_total as usize);
 
     Ok(CatalogSearchPage {
         items,
@@ -3794,6 +4551,8 @@ pub async fn search_catalog(
         nexus_available,
         thunderstore_available,
         modio_available,
+        steam_available,
+        raftmodding_available,
     })
 }
 
@@ -4454,6 +5213,8 @@ fn collection_hit_from_browse(
         namespace: Some(pkg.owner.clone()),
         package_name: Some(pkg.name.clone()),
         latest_version: has_version.then(|| pkg.latest_version.clone()),
+        steam_app_id: None,
+        steam_collection_id: None,
     }
 }
 
@@ -6010,6 +6771,1111 @@ pub async fn download_modio_mod(
     Ok(staged_all)
 }
 
+#[tauri::command]
+pub async fn get_raftmodding_mod(
+    state: State<'_, AppState>,
+    slug: String,
+) -> Result<RmModDetail, String> {
+    let client = RaftModdingClient::new().map_err(|e| e.to_string())?;
+    match client.get_mod(&slug).await {
+        Ok(m) => Ok(m.to_detail()),
+        Err(e) => {
+            if let Ok(mods) = get_raftmodding_mods_cached(&state).await {
+                if let Some(found) = mods.iter().find(|m| m.id.eq_ignore_ascii_case(slug.trim())) {
+                    return Ok(found.to_detail());
+                }
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
+pub(crate) async fn download_raftmodding_mod_inner(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    game_id: &str,
+    mod_slug: &str,
+    version_id: Option<u64>,
+    name: Option<&str>,
+    version: Option<&str>,
+    existing_dl_id: Option<String>,
+) -> Result<StagedMod, String> {
+    let client = RaftModdingClient::new().map_err(|e| e.to_string())?;
+    let detail = match client.get_mod(mod_slug).await {
+        Ok(m) => m,
+        Err(e) => {
+            let cached = get_raftmodding_mods_cached(state).await.map_err(|_| e.to_string())?;
+            cached
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(mod_slug.trim()))
+                .cloned()
+                .ok_or_else(|| e.to_string())?
+        }
+    };
+
+    let chosen_ver = if let Some(vid) = version_id {
+        detail
+            .versions
+            .iter()
+            .find(|v| v.id == vid)
+            .or_else(|| detail.latest_version())
+    } else if let Some(vstr) = version.map(str::trim).filter(|s| !s.is_empty()) {
+        detail
+            .versions
+            .iter()
+            .find(|v| v.version.eq_ignore_ascii_case(vstr))
+            .or_else(|| detail.latest_version())
+    } else {
+        detail.latest_version()
+    }
+    .ok_or_else(|| format!("No downloadable version for RaftModding mod `{mod_slug}`"))?
+    .clone();
+
+    let mod_title = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(detail.title.as_str())
+        .to_string();
+    let filename = raftmodding::filename_from_download_url(
+        &chosen_ver.download_url,
+        &detail.id,
+        &chosen_ver.version,
+    );
+    let dl_id = existing_dl_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let dest_dir = state.paths.downloads_dir().join(format!("rm_{dl_id}"));
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let dest = dest_dir.join(&filename);
+
+    let rm_source = DownloadResumeSource::Raftmodding {
+        game_id: game_id.to_string(),
+        mod_slug: detail.id.clone(),
+        version_id: Some(chosen_ver.id),
+        name: mod_title.clone(),
+        version: Some(chosen_ver.version.clone()),
+    };
+
+    push_download(
+        state,
+        DownloadItem::new(
+            dl_id.clone(),
+            mod_title.clone(),
+            "downloading",
+            None,
+            raftmodding_page(game_id, &detail.id),
+        ),
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
+    {
+        let mut jobs = state.download_jobs.lock().map_err(|e| e.to_string())?;
+        jobs.insert(
+            dl_id.clone(),
+            DownloadJob {
+                cancel: Arc::clone(&cancel),
+                pause: Arc::clone(&pause),
+                batch_id: None,
+                dest: Some(dest.clone()),
+                source: Some(rm_source.clone()),
+            },
+        );
+    }
+    store_restart_meta(state, &dl_id, rm_source);
+    if let Some(a) = app {
+        let _ = a.emit("downloads-changed", ());
+    }
+
+    let _permit = state
+        .download_slots
+        .acquire()
+        .await
+        .map_err(|_| "Download queue closed".to_string())?;
+
+    let control = crate::nexus::TransferControl {
+        cancel: Arc::clone(&cancel),
+        pause: Arc::clone(&pause),
+    };
+    let progress_app = app.cloned();
+    let progress_dl_id = dl_id.clone();
+    let last_emit = Arc::new(Mutex::new((Instant::now(), 0u64)));
+    let on_progress: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |done, total| {
+        if let Some(a) = &progress_app {
+            if let Ok(mut guard) = last_emit.lock() {
+                let elapsed = guard.0.elapsed();
+                if elapsed >= Duration::from_millis(120) || (total > 0 && done >= total) {
+                    let delta = done.saturating_sub(guard.1);
+                    let speed = if elapsed.as_secs_f64() > 0.0 {
+                        (delta as f64 / elapsed.as_secs_f64()) as u64
+                    } else {
+                        0
+                    };
+                    *guard = (Instant::now(), done);
+                    if let Some(st) = a.try_state::<AppState>() {
+                        report_download_progress(
+                            a,
+                            &st,
+                            &progress_dl_id,
+                            done,
+                            (total > 0).then_some(total),
+                            speed,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    match client
+        .download_file(
+            &chosen_ver.download_url,
+            &dest,
+            chosen_ver.file_hash_sha256.as_deref(),
+            &control,
+            on_progress,
+        )
+        .await
+    {
+        Ok(()) => {
+            update_download(state, &dl_id, "extracting", None);
+            if let Some(a) = app {
+                let _ = a.emit("downloads-changed", ());
+            }
+            let staged_res = mods::stage_raftmodding_mod(
+                &state.paths,
+                game_id,
+                &detail.id,
+                chosen_ver.id,
+                &mod_title,
+                Some(chosen_ver.version.clone()),
+                Some(filename),
+                detail.picture_url(),
+                &dest,
+            );
+            let _ = std::fs::remove_dir_all(&dest_dir);
+            match staged_res {
+                Ok(staged) => {
+                    update_download(state, &dl_id, "staged", None);
+                    clear_download_job(state, &dl_id);
+                    if let Some(a) = app {
+                        let _ = a.emit("downloads-changed", ());
+                    }
+                    Ok(staged)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    update_download(state, &dl_id, "failed", Some(msg.clone()));
+                    clear_download_job(state, &dl_id);
+                    if let Some(a) = app {
+                        let _ = a.emit("downloads-changed", ());
+                    }
+                    Err(msg)
+                }
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg == crate::nexus::CANCELLED_MSG {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+                mark_cancelled(state, &dl_id);
+                clear_download_job(state, &dl_id);
+                if let Some(a) = app {
+                    let _ = a.emit("downloads-changed", ());
+                }
+                return Err(msg);
+            }
+            if msg == crate::nexus::PAUSED_MSG {
+                update_download(state, &dl_id, "paused", None);
+                if let Some(a) = app {
+                    let _ = a.emit("downloads-changed", ());
+                }
+                return Err(msg);
+            }
+            let _ = std::fs::remove_dir_all(&dest_dir);
+            update_download(state, &dl_id, "failed", Some(msg.clone()));
+            clear_download_job(state, &dl_id);
+            if let Some(a) = app {
+                let _ = a.emit("downloads-changed", ());
+            }
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn download_raftmodding_mod(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_slug: String,
+    version_id: Option<u64>,
+    name: Option<String>,
+    version: Option<String>,
+) -> Result<StagedMod, String> {
+    download_raftmodding_mod_inner(
+        Some(&app),
+        &state,
+        &game_id,
+        &mod_slug,
+        version_id,
+        name.as_deref(),
+        version.as_deref(),
+        None,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_steam_workshop_mod(
+    state: State<'_, AppState>,
+    published_file_id: u64,
+) -> Result<crate::steam_workshop::SteamWorkshopItem, String> {
+    let client = state.steam_workshop_client()?;
+    client
+        .get_published_file_details(&[published_file_id])
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Steam Workshop item {published_file_id} not found"))
+}
+
+#[tauri::command]
+pub async fn get_steam_workshop_collection(
+    state: State<'_, AppState>,
+    collection_id: u64,
+) -> Result<crate::steam_workshop::SteamWorkshopCollectionDetail, String> {
+    let client = state.steam_workshop_client()?;
+    client
+        .get_collection_full(collection_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn check_steamcmd_status(
+    state: State<'_, AppState>,
+) -> Result<crate::steam_workshop::downloader::SteamCmdStatus, String> {
+    let (custom, username) = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        (cfg.steamcmd_path.clone(), cfg.steamcmd_username.clone())
+    };
+    Ok(crate::steam_workshop::downloader::detect_steamcmd(
+        &state.paths,
+        custom.as_deref(),
+        username.as_deref(),
+    ))
+}
+
+#[tauri::command]
+pub async fn install_steamcmd(
+    state: State<'_, AppState>,
+) -> Result<crate::steam_workshop::downloader::SteamCmdStatus, String> {
+    let username = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .steamcmd_username
+        .clone();
+    crate::steam_workshop::downloader::install_managed_steamcmd(&state.paths, username.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_steamcmd_path(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<crate::steam_workshop::downloader::SteamCmdStatus, String> {
+    let cleaned = path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let username = {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        cfg.steamcmd_path = cleaned.clone();
+        config::save_config(&state.paths, &cfg).map_err(|e| e.to_string())?;
+        cfg.steamcmd_username.clone()
+    };
+    Ok(crate::steam_workshop::downloader::detect_steamcmd(
+        &state.paths,
+        cleaned.as_deref(),
+        username.as_deref(),
+    ))
+}
+
+#[tauri::command]
+pub async fn steamcmd_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+    guard_code: Option<String>,
+) -> Result<crate::steam_workshop::downloader::SteamCmdLoginResult, String> {
+    let clean_user = username.trim().to_string();
+    if clean_user.is_empty() {
+        return Ok(
+            crate::steam_workshop::downloader::SteamCmdLoginResult::Failed {
+                message: "Steam username is required.".into(),
+            },
+        );
+    }
+    if password.is_empty() {
+        return Ok(
+            crate::steam_workshop::downloader::SteamCmdLoginResult::Failed {
+                message: "Steam password is required.".into(),
+            },
+        );
+    }
+
+    let custom_path = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .steamcmd_path
+        .clone();
+    let status = crate::steam_workshop::downloader::detect_steamcmd(
+        &state.paths,
+        custom_path.as_deref(),
+        Some(&clean_user),
+    );
+    let Some(bin_str) = status.path.as_deref() else {
+        return Ok(
+            crate::steam_workshop::downloader::SteamCmdLoginResult::Failed {
+                message: "SteamCMD is not installed yet. Install it first.".into(),
+            },
+        );
+    };
+
+    let isolated_home = crate::steam_workshop::downloader::isolated_steamcmd_home(&state.paths);
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state.steamcmd_login_cancel.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let _guard = state.steamcmd_lock.lock().await;
+    let app_clone = app.clone();
+    let res = crate::steam_workshop::downloader::login_steamcmd(
+        Path::new(bin_str),
+        &isolated_home,
+        &clean_user,
+        &password,
+        guard_code.as_deref(),
+        status.clone(),
+        Arc::clone(&cancel),
+        move |msg| {
+            let _ = app_clone.emit("steamcmd-login-status", msg);
+        },
+    )
+    .await;
+
+    if let Ok(mut slot) = state.steamcmd_login_cancel.lock() {
+        *slot = None;
+    }
+
+    if matches!(
+        res,
+        crate::steam_workshop::downloader::SteamCmdLoginResult::Success { .. }
+    ) {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        cfg.steamcmd_username = Some(clean_user);
+        config::save_config(&state.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn steamcmd_login_cancel(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(flag) = state
+        .steamcmd_login_cancel
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+    {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn steamcmd_test_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::steam_workshop::downloader::SteamCmdLoginResult, String> {
+    let (custom_path, username) = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        (cfg.steamcmd_path.clone(), cfg.steamcmd_username.clone())
+    };
+    let Some(user) = username.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(
+            crate::steam_workshop::downloader::SteamCmdLoginResult::Failed {
+                message: "No Steam account is signed in to SteamCMD.".into(),
+            },
+        );
+    };
+    let status = crate::steam_workshop::downloader::detect_steamcmd(
+        &state.paths,
+        custom_path.as_deref(),
+        Some(user),
+    );
+    let Some(bin_str) = status.path.as_deref() else {
+        return Ok(
+            crate::steam_workshop::downloader::SteamCmdLoginResult::Failed {
+                message: "SteamCMD is not installed.".into(),
+            },
+        );
+    };
+
+    let isolated_home = crate::steam_workshop::downloader::isolated_steamcmd_home(&state.paths);
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state.steamcmd_login_cancel.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let _guard = state.steamcmd_lock.lock().await;
+    let app_clone = app.clone();
+    let res = crate::steam_workshop::downloader::test_steamcmd_session(
+        Path::new(bin_str),
+        &isolated_home,
+        user,
+        status.clone(),
+        Arc::clone(&cancel),
+        move |msg| {
+            let _ = app_clone.emit("steamcmd-login-status", msg);
+        },
+    )
+    .await;
+
+    if let Ok(mut slot) = state.steamcmd_login_cancel.lock() {
+        *slot = None;
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn steamcmd_logout(
+    state: State<'_, AppState>,
+) -> Result<crate::steam_workshop::downloader::SteamCmdStatus, String> {
+    let custom_path = {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        cfg.steamcmd_username = None;
+        config::save_config(&state.paths, &cfg).map_err(|e| e.to_string())?;
+        cfg.steamcmd_path.clone()
+    };
+    crate::steam_workshop::downloader::clear_steamcmd_cached_tokens(&state.paths);
+    Ok(crate::steam_workshop::downloader::detect_steamcmd(
+        &state.paths,
+        custom_path.as_deref(),
+        None,
+    ))
+}
+
+#[tauri::command]
+pub fn open_steam_workshop_subscribe(
+    app: AppHandle,
+    published_file_id: u64,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let steam_uri = format!("steam://url/CommunityFilePage/{published_file_id}");
+    if app.opener().open_url(&steam_uri, None::<&str>).is_ok() {
+        return Ok(());
+    }
+    let web_url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={published_file_id}");
+    app.opener()
+        .open_url(&web_url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn scan_local_steam_workshop(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<Vec<crate::steam_workshop::local_import::LocalWorkshopItem>, String> {
+    let app_id = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let game = cfg
+            .managed_games
+            .iter()
+            .find(|g| g.id == game_id)
+            .ok_or_else(|| "Managed game not found".to_string())?;
+        game.steam_workshop_app_id
+            .filter(|&id| id > 0)
+            .or_else(|| {
+                crate::tools::executables::steam_app_id_from_install(&game.install_path)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&id| id > 0)
+            })
+            .ok_or_else(|| "No Steam Workshop App ID configured for this game.".to_string())?
+    };
+
+    let order = mods::load_loadorder(&state.paths, &game_id).map_err(|e| e.to_string())?;
+    let mut items =
+        crate::steam_workshop::local_import::scan_local_workshop(app_id, &order.mods);
+    if items.is_empty() {
+        return Ok(items);
+    }
+
+    let ids: Vec<u64> = items.iter().map(|i| i.published_file_id).collect();
+    if let Ok(client) = state.steam_workshop_client() {
+        if let Ok(details) = client.get_published_file_details(&ids).await {
+            let map: HashMap<u64, crate::steam_workshop::SteamWorkshopItem> = details
+                .into_iter()
+                .map(|d| (d.published_file_id, d))
+                .collect();
+            for item in &mut items {
+                if let Some(d) = map.get(&item.published_file_id) {
+                    item.title = Some(d.title.clone());
+                    item.author = d.author.clone();
+                    item.preview_url = d.preview_url.clone();
+                    item.summary = d.short_description.clone();
+                    item.tags = d.tags.clone();
+                }
+            }
+        }
+    }
+
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn import_local_steam_workshop_mods(
+    state: State<'_, AppState>,
+    game_id: String,
+    published_file_ids: Vec<u64>,
+) -> Result<Vec<StagedMod>, String> {
+    let app_id = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let game = cfg
+            .managed_games
+            .iter()
+            .find(|g| g.id == game_id)
+            .ok_or_else(|| "Managed game not found".to_string())?;
+        game.steam_workshop_app_id
+            .filter(|&id| id > 0)
+            .or_else(|| {
+                crate::tools::executables::steam_app_id_from_install(&game.install_path)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&id| id > 0)
+            })
+            .ok_or_else(|| "No Steam Workshop App ID configured for this game.".to_string())?
+    };
+
+    let order = mods::load_loadorder(&state.paths, &game_id).map_err(|e| e.to_string())?;
+    let scanned = crate::steam_workshop::local_import::scan_local_workshop(app_id, &order.mods);
+    let wanted: HashSet<u64> = published_file_ids.into_iter().collect();
+    let targets: Vec<_> = scanned
+        .into_iter()
+        .filter(|item| wanted.contains(&item.published_file_id))
+        .collect();
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let target_ids: Vec<u64> = targets.iter().map(|i| i.published_file_id).collect();
+    let details_map: HashMap<u64, crate::steam_workshop::SteamWorkshopItem> = state
+        .steam_workshop_client()
+        .ok()
+        .and_then(|c| {
+            // Will be resolved below
+            Some(c)
+        })
+        .map(|_| HashMap::new())
+        .unwrap_or_default();
+    let details_map = match state.steam_workshop_client() {
+        Ok(client) => client
+            .get_published_file_details(&target_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.published_file_id, d))
+            .collect(),
+        Err(_) => details_map,
+    };
+
+    let mut staged_out = Vec::new();
+    for item in targets {
+        let detail = details_map.get(&item.published_file_id);
+        let name = detail
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| format!("Workshop Mod {}", item.published_file_id));
+        let time_updated = detail
+            .map(|d| d.time_updated)
+            .filter(|&ts| ts > 0)
+            .or((item.local_time_updated > 0).then_some(item.local_time_updated));
+        let picture_url = detail.and_then(|d| d.preview_url.clone());
+        let version = time_updated.and_then(crate::steam_workshop::format_timestamp_version);
+        let staged = mods::stage_steam_workshop_dir(
+            &state.paths,
+            &game_id,
+            app_id,
+            item.published_file_id,
+            time_updated,
+            &name,
+            version,
+            picture_url,
+            Path::new(&item.content_path),
+        )
+        .map_err(|e| e.to_string())?;
+        staged_out.push(staged);
+    }
+
+    Ok(staged_out)
+}
+
+async fn download_single_steam_workshop_item(
+    app: &AppHandle,
+    state: &AppState,
+    game_id: &str,
+    app_id: u32,
+    published_file_id: u64,
+    fallback_name: &str,
+    batch_id: Option<&str>,
+    batch_label: Option<&str>,
+) -> Result<StagedMod, String> {
+    let client = state.steam_workshop_client()?;
+    let detail = client
+        .get_published_file_details(&[published_file_id])
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| crate::steam_workshop::SteamWorkshopItem {
+            published_file_id,
+            app_id,
+            title: fallback_name.to_string(),
+            short_description: None,
+            description: None,
+            preview_url: None,
+            previews: Vec::new(),
+            creator_steam_id: String::new(),
+            author: None,
+            subscriptions: 0,
+            favorited: 0,
+            views: 0,
+            file_size: 0,
+            file_url: None,
+            filename: None,
+            time_created: 0,
+            time_updated: 0,
+            tags: Vec::new(),
+            children: Vec::new(),
+            is_collection: false,
+            workshop_url: format!(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id={published_file_id}"
+            ),
+        });
+
+    let effective_app_id = if detail.app_id > 0 { detail.app_id } else { app_id };
+    let label = if detail.title.trim().is_empty() {
+        fallback_name.to_string()
+    } else {
+        detail.title.clone()
+    };
+
+    let dl_id = uuid::Uuid::new_v4().to_string();
+    let mut item_row = DownloadItem::new(
+        dl_id.clone(),
+        label.clone(),
+        "downloading",
+        batch_id.map(String::from),
+        steam_page(game_id, effective_app_id, published_file_id),
+    );
+    item_row.batch_label = batch_label.map(String::from);
+    push_download(state, item_row);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
+    let steam_source = DownloadResumeSource::Steam {
+        game_id: game_id.to_string(),
+        app_id: effective_app_id,
+        published_file_id,
+        name: label.clone(),
+    };
+    {
+        let mut jobs = state.download_jobs.lock().map_err(|e| e.to_string())?;
+        jobs.insert(
+            dl_id.clone(),
+            DownloadJob {
+                cancel: Arc::clone(&cancel),
+                pause: Arc::clone(&pause),
+                batch_id: batch_id.map(String::from),
+                dest: None,
+                source: Some(steam_source),
+            },
+        );
+    }
+    let _ = app.emit("downloads-changed", ());
+
+    // Tiers 1 & 2: Legacy direct file_url or fresh local Steam Workshop cache
+    let app_for_prog = app.clone();
+    let dl_for_prog = dl_id.clone();
+    let fast_res = crate::steam_workshop::downloader::try_fast_tiers(
+        &detail,
+        &state.paths.downloads_dir(),
+        &dl_id,
+        Arc::clone(&cancel),
+        move |downloaded, total| {
+            let _ = app_for_prog.emit(
+                "download-progress",
+                serde_json::json!({
+                    "id": dl_for_prog,
+                    "bytes_downloaded": downloaded,
+                    "bytes_total": total,
+                }),
+            );
+        },
+    )
+    .await;
+
+    let outcome = match fast_res {
+        Ok(Some(out)) => out,
+        Ok(None) => {
+            // Tier 3: Try steamcmd download (authenticated if signed in, otherwise anonymous)
+            let (custom_path, steamcmd_username) = state
+                .config
+                .lock()
+                .ok()
+                .map(|c| (c.steamcmd_path.clone(), c.steamcmd_username.clone()))
+                .unwrap_or((None, None));
+            let sc_status = crate::steam_workshop::downloader::detect_steamcmd(
+                &state.paths,
+                custom_path.as_deref(),
+                steamcmd_username.as_deref(),
+            );
+            let mut need_steam_client_fallback = false;
+            let mut tier3_result: Option<PathBuf> = None;
+
+            if let Some(bin_str) = sc_status.path.as_deref() {
+                let work_dir = state
+                    .paths
+                    .downloads_dir()
+                    .join(format!("steamcmd_work_{dl_id}"));
+                let isolated_home =
+                    crate::steam_workshop::downloader::isolated_steamcmd_home(&state.paths);
+                let _guard = state.steamcmd_lock.lock().await;
+                let res = crate::steam_workshop::downloader::download_via_steamcmd(
+                    Path::new(bin_str),
+                    &work_dir,
+                    &isolated_home,
+                    steamcmd_username.as_deref(),
+                    effective_app_id,
+                    published_file_id,
+                    Arc::clone(&cancel),
+                    |_status_line| {},
+                )
+                .await;
+                match res {
+                    Ok(dir) => {
+                        tier3_result = Some(dir);
+                    }
+                    Err(crate::steam_workshop::downloader::SteamCmdDownloadError::OwnershipRequired(_)) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        need_steam_client_fallback = true;
+                    }
+                    Err(crate::steam_workshop::downloader::SteamCmdDownloadError::Cancelled) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        update_download(state, &dl_id, "cancelled", None);
+                        clear_download_job(state, &dl_id);
+                        let _ = app.emit("downloads-changed", ());
+                        return Err("Download cancelled".into());
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        let msg = e.to_string();
+                        update_download(state, &dl_id, "failed", Some(msg.clone()));
+                        clear_download_job(state, &dl_id);
+                        let _ = app.emit("downloads-changed", ());
+                        return Err(msg);
+                    }
+                }
+            } else {
+                need_steam_client_fallback = true;
+            }
+
+            if let Some(dir) = tier3_result {
+                crate::steam_workshop::downloader::SteamDownloadOutcome::Directory(dir)
+            } else if need_steam_client_fallback {
+                // Tier 4: Steam client subscribe + local folder watch fallback
+                update_download(
+                    state,
+                    &dl_id,
+                    "awaiting_steam_subscribe",
+                    Some(format!(
+                        "Subscribe in Steam for Workshop item {published_file_id}; Emperor will stage it automatically once Steam finishes downloading."
+                    )),
+                );
+                let _ = open_steam_workshop_subscribe(app.clone(), published_file_id);
+                let _ = app.emit("downloads-changed", ());
+
+                match crate::steam_workshop::downloader::wait_for_steam_client_download(
+                    effective_app_id,
+                    published_file_id,
+                    detail.time_updated,
+                    Arc::clone(&cancel),
+                )
+                .await
+                {
+                    Ok(dir) => crate::steam_workshop::downloader::SteamDownloadOutcome::Directory(dir),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let status = if cancel.load(Ordering::Relaxed) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        };
+                        update_download(state, &dl_id, status, (status == "failed").then_some(msg.clone()));
+                        clear_download_job(state, &dl_id);
+                        let _ = app.emit("downloads-changed", ());
+                        return Err(msg);
+                    }
+                }
+            } else {
+                unreachable!()
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if cancel.load(Ordering::Relaxed) {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            update_download(state, &dl_id, status, (status == "failed").then_some(msg.clone()));
+            clear_download_job(state, &dl_id);
+            let _ = app.emit("downloads-changed", ());
+            return Err(msg);
+        }
+    };
+
+    update_download(state, &dl_id, "extracting", None);
+    let _ = app.emit("downloads-changed", ());
+
+    let time_updated = (detail.time_updated > 0).then_some(detail.time_updated);
+    let version = time_updated.and_then(crate::steam_workshop::format_timestamp_version);
+    let stage_res = match &outcome {
+        crate::steam_workshop::downloader::SteamDownloadOutcome::Archive(archive_path) => {
+            let res = mods::stage_steam_workshop_archive(
+                &state.paths,
+                game_id,
+                effective_app_id,
+                published_file_id,
+                time_updated,
+                &label,
+                version,
+                detail.preview_url.clone(),
+                archive_path,
+            );
+            remove_download_archive(archive_path, &state.paths.downloads_dir());
+            res
+        }
+        crate::steam_workshop::downloader::SteamDownloadOutcome::Directory(dir_path) => {
+            let res = mods::stage_steam_workshop_dir(
+                &state.paths,
+                game_id,
+                effective_app_id,
+                published_file_id,
+                time_updated,
+                &label,
+                version,
+                detail.preview_url.clone(),
+                dir_path,
+            );
+            // Clean up temporary steamcmd work dir and any fallback copy inside
+            // Emperor's isolated steamcmd directories (never touch user Steam libraries).
+            let work_dir = state
+                .paths
+                .downloads_dir()
+                .join(format!("steamcmd_work_{dl_id}"));
+            if work_dir.exists() {
+                let _ = std::fs::remove_dir_all(&work_dir);
+            }
+            let isolated_home =
+                crate::steam_workshop::downloader::isolated_steamcmd_home(&state.paths);
+            let managed_dir =
+                crate::steam_workshop::downloader::managed_steamcmd_dir(&state.paths);
+            if (dir_path.starts_with(&isolated_home) || dir_path.starts_with(&managed_dir))
+                && dir_path.exists()
+            {
+                let _ = std::fs::remove_dir_all(dir_path);
+            }
+            res
+        }
+    };
+
+    match stage_res {
+        Ok(staged) => {
+            update_download(state, &dl_id, "done", None);
+            finish_download_success(state, &dl_id);
+            let _ = app.emit("downloads-changed", ());
+            Ok(staged)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            update_download(state, &dl_id, "failed", Some(msg.clone()));
+            clear_download_job(state, &dl_id);
+            let _ = app.emit("downloads-changed", ());
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn download_steam_workshop_mod(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+    app_id: u32,
+    published_file_id: u64,
+    name: String,
+    install_deps: Option<bool>,
+) -> Result<Vec<StagedMod>, String> {
+    let install_deps = install_deps.unwrap_or(false);
+    let mut dep_ids: Vec<u64> = Vec::new();
+    let mut staged_all: Vec<StagedMod> = Vec::new();
+
+    if let Ok(client) = state.steam_workshop_client() {
+        if let Ok(details) = client.get_published_file_details(&[published_file_id]).await {
+            if let Some(root) = details.into_iter().next() {
+                for dep_id in root.children {
+                    if dep_id == 0 || dep_id == published_file_id {
+                        continue;
+                    }
+                    dep_ids.push(dep_id);
+                    if !install_deps {
+                        continue;
+                    }
+                    let order = mods::load_loadorder(&state.paths, &game_id)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(existing) = mods::find_steam_mod(&order, app_id, dep_id) {
+                        staged_all.push(existing.clone());
+                        continue;
+                    }
+                    let dep_staged = download_single_steam_workshop_item(
+                        &app,
+                        &state,
+                        &game_id,
+                        app_id,
+                        dep_id,
+                        &format!("Workshop #{dep_id} (dependency)"),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    staged_all.push(dep_staged);
+                }
+            }
+        }
+    }
+
+    let root_staged = download_single_steam_workshop_item(
+        &app,
+        &state,
+        &game_id,
+        app_id,
+        published_file_id,
+        &name,
+        None,
+        None,
+    )
+    .await?;
+    let root_id = root_staged.id.clone();
+    staged_all.push(root_staged);
+
+    if !dep_ids.is_empty() {
+        let dep_staged_ids: Vec<String> = dep_ids
+            .iter()
+            .map(|id| mods::steam_identity_id(app_id, *id))
+            .collect();
+        let _ = mods::merge_mod_meta(
+            &state.paths,
+            &game_id,
+            &root_id,
+            &[],
+            &dep_staged_ids,
+            None,
+            None,
+        );
+    }
+
+    Ok(staged_all)
+}
+
+#[tauri::command]
+pub async fn download_steam_workshop_collection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+    app_id: u32,
+    collection_id: u64,
+    name: Option<String>,
+) -> Result<Vec<StagedMod>, String> {
+    let client = state.steam_workshop_client()?;
+    let full = client
+        .get_collection_full(collection_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let coll_name = name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| full.collection.title.clone());
+    let effective_app_id = if full.collection.app_id > 0 {
+        full.collection.app_id
+    } else {
+        app_id
+    };
+    let batch_id = format!("steam-collection:{effective_app_id}:{collection_id}");
+    let mut staged_all = Vec::new();
+    let mut member_ids = Vec::new();
+
+    for item in &full.items {
+        let staged = download_single_steam_workshop_item(
+            &app,
+            &state,
+            &game_id,
+            effective_app_id,
+            item.published_file_id,
+            &item.title,
+            Some(&batch_id),
+            Some(&coll_name),
+        )
+        .await?;
+        let _ = mods::merge_mod_meta(
+            &state.paths,
+            &game_id,
+            &staged.id,
+            std::slice::from_ref(&batch_id),
+            &[],
+            None,
+            None,
+        );
+        member_ids.push(staged.id.clone());
+        staged_all.push(staged);
+    }
+
+    let installed = mods::InstalledCollection {
+        id: batch_id,
+        source: mods::CollectionSource::Steam,
+        kind: mods::CollectionKind::Collection,
+        name: coll_name,
+        slug: Some(collection_id.to_string()),
+        version: crate::steam_workshop::format_timestamp_version(full.collection.time_updated),
+        steam_app_id: Some(effective_app_id),
+        steam_collection_id: Some(collection_id),
+        mod_ids: member_ids.clone(),
+        installed_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
+    };
+    let _ = mods::record_installed_collection(&state.paths, &game_id, installed, &member_ids);
+
+    Ok(staged_all)
+}
+
 fn staging_contains_filename(root: &Path, file_name: &str) -> bool {
     if !root.is_dir() {
         return false;
@@ -6137,6 +8003,289 @@ async fn collect_requirement_seeds(
     missing
 }
 
+struct SteamRequirementSeed {
+    staged_id: String,
+    name: String,
+    app_id: u32,
+    published_file_id: u64,
+}
+
+fn steam_seed_from_staged(staged: &StagedMod) -> Option<SteamRequirementSeed> {
+    if !staged.enabled || staged.source != ModSource::Steam {
+        return None;
+    }
+    let app_id = staged.steam_app_id.filter(|&id| id > 0)?;
+    let pub_id = staged.steam_published_file_id.filter(|&id| id > 0)?;
+    Some(SteamRequirementSeed {
+        staged_id: staged.id.clone(),
+        name: staged.name.clone(),
+        app_id,
+        published_file_id: pub_id,
+    })
+}
+
+async fn collect_steam_requirements(
+    state: &AppState,
+    order: &mods::LoadOrder,
+    seeds: Vec<SteamRequirementSeed>,
+) -> (
+    Vec<nexus::SteamRequirementDownload>,
+    Vec<nexus::requirements::StagedRequirementNote>,
+) {
+    if seeds.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(client) = state.steam_workshop_client() else {
+        return (Vec::new(), Vec::new());
+    };
+    let pub_ids: Vec<u64> = seeds.iter().map(|s| s.published_file_id).collect();
+    let Ok(details) = client.get_published_file_details(&pub_ids).await else {
+        return (Vec::new(), Vec::new());
+    };
+    let by_pub: HashMap<u64, crate::steam_workshop::SteamWorkshopItem> = details
+        .into_iter()
+        .map(|d| (d.published_file_id, d))
+        .collect();
+
+    let mut missing_map: HashMap<(u32, u64), (Vec<String>, Vec<String>)> = HashMap::new();
+    let mut staged_map: HashMap<String, nexus::requirements::StagedRequirementNote> =
+        HashMap::new();
+
+    for seed in &seeds {
+        let Some(item) = by_pub.get(&seed.published_file_id) else {
+            continue;
+        };
+        let eff_app = if item.app_id > 0 {
+            item.app_id
+        } else {
+            seed.app_id
+        };
+        for &dep_id in &item.children {
+            if dep_id == 0 || dep_id == seed.published_file_id {
+                continue;
+            }
+            if let Some(existing) = mods::find_steam_mod(order, eff_app, dep_id) {
+                let entry = staged_map.entry(existing.id.clone()).or_insert_with(|| {
+                    nexus::requirements::StagedRequirementNote {
+                        staged_id: existing.id.clone(),
+                        name: existing.name.clone(),
+                        enabled: existing.enabled,
+                        required_by: Vec::new(),
+                        required_by_names: Vec::new(),
+                    }
+                });
+                if !seed.staged_id.is_empty() && !entry.required_by.contains(&seed.staged_id) {
+                    entry.required_by.push(seed.staged_id.clone());
+                }
+                if !seed.name.is_empty() && !entry.required_by_names.contains(&seed.name) {
+                    entry.required_by_names.push(seed.name.clone());
+                }
+            } else {
+                let entry = missing_map.entry((eff_app, dep_id)).or_default();
+                if !seed.staged_id.is_empty() && !entry.0.contains(&seed.staged_id) {
+                    entry.0.push(seed.staged_id.clone());
+                }
+                if !seed.name.is_empty() && !entry.1.contains(&seed.name) {
+                    entry.1.push(seed.name.clone());
+                }
+            }
+        }
+    }
+
+    let mut steam_downloads = Vec::new();
+    if !missing_map.is_empty() {
+        let missing_ids: Vec<u64> = missing_map.keys().map(|(_, id)| *id).collect();
+        let dep_details: HashMap<u64, crate::steam_workshop::SteamWorkshopItem> = client
+            .get_published_file_details(&missing_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.published_file_id, d))
+            .collect();
+        for ((eff_app, dep_id), (req_by, req_by_names)) in missing_map {
+            let dep_item = dep_details.get(&dep_id);
+            let name = dep_item
+                .map(|d| d.title.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("Workshop Item #{dep_id}"));
+            let url = dep_item
+                .map(|d| d.workshop_url.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| {
+                    format!("https://steamcommunity.com/sharedfiles/filedetails/?id={dep_id}")
+                });
+            steam_downloads.push(nexus::SteamRequirementDownload {
+                app_id: dep_item
+                    .map(|d| d.app_id)
+                    .filter(|&id| id > 0)
+                    .unwrap_or(eff_app),
+                published_file_id: dep_id,
+                name,
+                url,
+                required_by: req_by,
+                required_by_names: req_by_names,
+            });
+        }
+        steam_downloads.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
+    let staged_notes: Vec<_> = staged_map.into_values().collect();
+    (steam_downloads, staged_notes)
+}
+
+struct RaftmoddingRequirementSeed {
+    staged_id: String,
+    name: String,
+    mod_slug: String,
+    staging_path: Option<String>,
+}
+
+fn raftmodding_seed_from_staged(staged: &StagedMod) -> Option<RaftmoddingRequirementSeed> {
+    if !staged.enabled || staged.source != ModSource::Raftmodding {
+        return None;
+    }
+    let slug = staged
+        .raftmodding_mod_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(RaftmoddingRequirementSeed {
+        staged_id: staged.id.clone(),
+        name: staged.name.clone(),
+        mod_slug: slug.to_string(),
+        staging_path: (!staged.staging_path.trim().is_empty())
+            .then(|| staged.staging_path.clone()),
+    })
+}
+
+async fn collect_raftmodding_requirements(
+    state: &AppState,
+    order: &mods::LoadOrder,
+    seeds: Vec<RaftmoddingRequirementSeed>,
+    fetch_pages: bool,
+) -> (
+    Vec<nexus::RaftmoddingRequirementDownload>,
+    Vec<nexus::requirements::StagedRequirementNote>,
+) {
+    if seeds.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let all_mods = get_raftmodding_mods_cached(state).await.unwrap_or_default();
+    let by_slug: HashMap<String, &raftmodding::RmMod> = all_mods
+        .iter()
+        .map(|m| (m.id.to_ascii_lowercase(), m))
+        .collect();
+    let client = if fetch_pages {
+        raftmodding::RaftModdingClient::new().ok()
+    } else {
+        None
+    };
+
+    let mut missing_map: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    let mut staged_map: HashMap<String, nexus::requirements::StagedRequirementNote> = HashMap::new();
+
+    for seed in &seeds {
+        let self_lower = seed.mod_slug.trim().to_ascii_lowercase();
+        let mut dep_slugs: Vec<String> = Vec::new();
+
+        // 1. Offline inspection of staged `.rmod` archive (`modinfo.json`).
+        if let Some(ref sp) = seed.staging_path {
+            for dep in raftmodding::inspect_rmod_dependencies(Path::new(sp), &self_lower) {
+                if !dep_slugs.contains(&dep) {
+                    dep_slugs.push(dep);
+                }
+            }
+        }
+
+        // 2. Cached catalog description + latest changelog requirement links.
+        if let Some(rm) = by_slug.get(&self_lower) {
+            for dep in raftmodding::extract_raftmodding_mod_slugs_from_text(&rm.description, &self_lower) {
+                if !dep_slugs.contains(&dep) {
+                    dep_slugs.push(dep);
+                }
+            }
+            if let Some(latest) = rm.latest_version() {
+                for dep in raftmodding::extract_raftmodding_mod_slugs_from_text(&latest.changelog, &self_lower) {
+                    if !dep_slugs.contains(&dep) {
+                        dep_slugs.push(dep);
+                    }
+                }
+            }
+        }
+
+        // 3. Optional RaftModding mod page README fetch (for explicit requirement links).
+        if let Some(ref c) = client {
+            if let Ok(html) = c.fetch_mod_page_html(&self_lower).await {
+                for dep in raftmodding::extract_raftmodding_mod_slugs_from_text(&html, &self_lower) {
+                    if !dep_slugs.contains(&dep) {
+                        dep_slugs.push(dep);
+                    }
+                }
+            }
+        }
+
+        for dep_slug in dep_slugs {
+            if dep_slug == self_lower {
+                continue;
+            }
+            // Only accept slugs that correspond to real mods in the RaftModding catalog
+            // (when catalog is loaded) to prevent false positives from arbitrary links.
+            if !by_slug.is_empty() && !by_slug.contains_key(&dep_slug) {
+                continue;
+            }
+            if let Some(existing) = mods::find_raftmodding_mod(order, &dep_slug) {
+                let entry = staged_map.entry(existing.id.clone()).or_insert_with(|| {
+                    nexus::requirements::StagedRequirementNote {
+                        staged_id: existing.id.clone(),
+                        name: existing.name.clone(),
+                        enabled: existing.enabled,
+                        required_by: Vec::new(),
+                        required_by_names: Vec::new(),
+                    }
+                });
+                if !seed.staged_id.is_empty() && !entry.required_by.contains(&seed.staged_id) {
+                    entry.required_by.push(seed.staged_id.clone());
+                }
+                if !seed.name.is_empty() && !entry.required_by_names.contains(&seed.name) {
+                    entry.required_by_names.push(seed.name.clone());
+                }
+            } else {
+                let entry = missing_map.entry(dep_slug).or_default();
+                if !seed.staged_id.is_empty() && !entry.0.contains(&seed.staged_id) {
+                    entry.0.push(seed.staged_id.clone());
+                }
+                if !seed.name.is_empty() && !entry.1.contains(&seed.name) {
+                    entry.1.push(seed.name.clone());
+                }
+            }
+        }
+    }
+
+    let mut rm_downloads = Vec::new();
+    for (dep_slug, (req_by, req_by_names)) in missing_map {
+        let rm = by_slug.get(&dep_slug);
+        let canonical_slug = rm.map(|m| m.id.clone()).unwrap_or_else(|| dep_slug.clone());
+        let name = rm
+            .map(|m| m.title.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| canonical_slug.clone());
+        let url = rm
+            .map(|m| m.mod_url())
+            .unwrap_or_else(|| format!("{}/mods/{canonical_slug}", raftmodding::RM_BASE));
+        rm_downloads.push(nexus::RaftmoddingRequirementDownload {
+            mod_slug: canonical_slug,
+            name,
+            url,
+            required_by: req_by,
+            required_by_names: req_by_names,
+        });
+    }
+    rm_downloads.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let staged_notes: Vec<_> = staged_map.into_values().collect();
+    (rm_downloads, staged_notes)
+}
+
 #[tauri::command]
 pub async fn missing_nexus_requirements(
     state: State<'_, AppState>,
@@ -6145,20 +8294,91 @@ pub async fn missing_nexus_requirements(
 ) -> Result<nexus::MissingRequirements, String> {
     let order = mods::load_loadorder(&state.paths, &game_id).map_err(|e| e.to_string())?;
     let staged = staged_nexus_mods(&order.mods);
-    let seeds = match staged_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) => {
-            let staged_mod = order
-                .mods
-                .iter()
-                .find(|m| m.id == id)
-                .ok_or_else(|| format!("Staged mod not found: {id}"))?;
-            seed_from_staged(staged_mod)
-                .ok_or_else(|| "Requirements are available for Nexus mods.".to_string())
-                .map(|seed| vec![seed])?
+    if let Some(id) = staged_id.as_deref().filter(|id| !id.is_empty()) {
+        let staged_mod = order
+            .mods
+            .iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| format!("Staged mod not found: {id}"))?;
+        if staged_mod.source == ModSource::Steam {
+            let Some(app_id) = staged_mod.steam_app_id.filter(|&v| v > 0) else {
+                return Ok(nexus::MissingRequirements::default());
+            };
+            let Some(pub_id) = staged_mod.steam_published_file_id.filter(|&v| v > 0) else {
+                return Ok(nexus::MissingRequirements::default());
+            };
+            let (steam_reqs, steam_staged) = collect_steam_requirements(
+                &state,
+                &order,
+                vec![SteamRequirementSeed {
+                    staged_id: staged_mod.id.clone(),
+                    name: staged_mod.name.clone(),
+                    app_id,
+                    published_file_id: pub_id,
+                }],
+            )
+            .await;
+            return Ok(nexus::MissingRequirements {
+                steam: steam_reqs,
+                staged: steam_staged,
+                ..Default::default()
+            });
         }
-        None => order.mods.iter().filter_map(seed_from_staged).collect(),
-    };
-    Ok(collect_requirement_seeds(&state, seeds, staged).await)
+        if staged_mod.source == ModSource::Raftmodding {
+            let Some(slug) = staged_mod
+                .raftmodding_mod_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(nexus::MissingRequirements::default());
+            };
+            let (rm_reqs, rm_staged) = collect_raftmodding_requirements(
+                &state,
+                &order,
+                vec![RaftmoddingRequirementSeed {
+                    staged_id: staged_mod.id.clone(),
+                    name: staged_mod.name.clone(),
+                    mod_slug: slug.to_string(),
+                    staging_path: (!staged_mod.staging_path.trim().is_empty())
+                        .then(|| staged_mod.staging_path.clone()),
+                }],
+                true,
+            )
+            .await;
+            return Ok(nexus::MissingRequirements {
+                raftmodding: rm_reqs,
+                staged: rm_staged,
+                ..Default::default()
+            });
+        }
+        let seed = seed_from_staged(staged_mod).ok_or_else(|| {
+            "Requirements are available for Nexus, Steam Workshop, and RaftModding mods.".to_string()
+        })?;
+        return Ok(collect_requirement_seeds(&state, vec![seed], staged).await);
+    }
+
+    let nexus_seeds: Vec<_> = order.mods.iter().filter_map(seed_from_staged).collect();
+    let steam_seeds: Vec<_> = order
+        .mods
+        .iter()
+        .filter_map(steam_seed_from_staged)
+        .collect();
+    let rm_seeds: Vec<_> = order
+        .mods
+        .iter()
+        .filter_map(raftmodding_seed_from_staged)
+        .collect();
+    let (mut result, (steam_reqs, steam_staged), (rm_reqs, rm_staged)) = tokio::join!(
+        collect_requirement_seeds(&state, nexus_seeds, staged),
+        collect_steam_requirements(&state, &order, steam_seeds),
+        collect_raftmodding_requirements(&state, &order, rm_seeds, false),
+    );
+    result.steam = steam_reqs;
+    result.raftmodding = rm_reqs;
+    result.staged.extend(steam_staged);
+    result.staged.extend(rm_staged);
+    Ok(result)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6456,6 +8676,62 @@ pub async fn nexus_mod_requirements(
 }
 
 #[tauri::command]
+pub async fn steam_mod_requirements(
+    state: State<'_, AppState>,
+    game_id: String,
+    app_id: u32,
+    published_file_id: u64,
+    name: String,
+) -> Result<nexus::MissingRequirements, String> {
+    let order = mods::load_loadorder(&state.paths, &game_id).map_err(|e| e.to_string())?;
+    let existing = mods::find_steam_mod(&order, app_id, published_file_id);
+    let seed = SteamRequirementSeed {
+        staged_id: existing.map(|m| m.id.clone()).unwrap_or_default(),
+        name: existing
+            .map(|m| m.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(name),
+        app_id,
+        published_file_id,
+    };
+    let (steam_reqs, steam_staged) = collect_steam_requirements(&state, &order, vec![seed]).await;
+    Ok(nexus::MissingRequirements {
+        steam: steam_reqs,
+        staged: steam_staged,
+        ..Default::default()
+    })
+}
+
+#[tauri::command]
+pub async fn raftmodding_mod_requirements(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_slug: String,
+    name: String,
+) -> Result<nexus::MissingRequirements, String> {
+    let order = mods::load_loadorder(&state.paths, &game_id).map_err(|e| e.to_string())?;
+    let existing = mods::find_raftmodding_mod(&order, &mod_slug);
+    let seed = RaftmoddingRequirementSeed {
+        staged_id: existing.map(|m| m.id.clone()).unwrap_or_default(),
+        name: existing
+            .map(|m| m.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(name),
+        mod_slug: mod_slug.trim().to_string(),
+        staging_path: existing
+            .map(|m| m.staging_path.clone())
+            .filter(|p| !p.trim().is_empty()),
+    };
+    let (rm_reqs, rm_staged) =
+        collect_raftmodding_requirements(&state, &order, vec![seed], true).await;
+    Ok(nexus::MissingRequirements {
+        raftmodding: rm_reqs,
+        staged: rm_staged,
+        ..Default::default()
+    })
+}
+
+#[tauri::command]
 pub fn link_staged_requirements(
     state: State<'_, AppState>,
     game_id: String,
@@ -6588,6 +8864,7 @@ pub struct CollectionCatalogPage {
     pub has_more: bool,
     pub nexus_available: bool,
     pub thunderstore_available: bool,
+    pub steam_available: bool,
 }
 
 fn interleave_collection_hits(
@@ -6628,7 +8905,7 @@ pub async fn search_collection_catalog(
     offset: Option<u32>,
     count: Option<u32>,
 ) -> Result<CollectionCatalogPage, String> {
-    let (nexus_domain, ts_community, adult) = {
+    let (nexus_domain, ts_community, steam_app_id, adult) = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
         let game = cfg
             .managed_games
@@ -6642,17 +8919,31 @@ pub async fn search_collection_catalog(
                 Some(game.nexus_domain.clone())
             },
             game.thunderstore_community.clone(),
+            game.steam_workshop_app_id.filter(|&id| id > 0),
             cfg.adult_content,
         )
     };
     let filter = source_filter.unwrap_or_else(|| "all".into()).to_lowercase();
     let want_nexus = (filter == "all" || filter == "nexus") && nexus_domain.is_some();
     let want_ts = (filter == "all" || filter == "thunderstore") && ts_community.is_some();
-    if !want_nexus && !want_ts {
+    let want_steam = (filter == "all" || filter == "steam") && steam_app_id.is_some();
+    if filter == "steam" && want_steam {
+        if let Ok(client) = state.steam_workshop_client() {
+            if !client.has_api_key() {
+                return Err(
+                    "Steam Workshop search requires a Steam Web API key. Add a free key in Settings → Accounts → Steam Library Sync."
+                        .into(),
+                );
+            }
+        }
+    }
+    if !want_nexus && !want_ts && !want_steam {
         return Err(catalog_source_unavailable_error(
             &filter,
             nexus_domain.is_some(),
             ts_community.is_some(),
+            false,
+            steam_app_id.is_some(),
             false,
             true,
         ));
@@ -6677,7 +8968,7 @@ pub async fn search_collection_catalog(
                 Ok(client) => {
                     nexus_available = true;
                     let opts = nexus::BrowseSearchOpts {
-                        sort: sort.unwrap_or_else(|| "endorsements".into()),
+                        sort: sort.clone().unwrap_or_else(|| "endorsements".into()),
                         category,
                         tags_include: tags_include.unwrap_or_default(),
                         tags_exclude: tags_exclude.unwrap_or_default(),
@@ -6720,10 +9011,49 @@ pub async fn search_collection_catalog(
         }
     }
 
-    let items = interleave_collection_hits(vec![nexus_hits, ts_hits]);
-    let total_count = nexus_total.saturating_add(ts_total);
+    let mut steam_hits = Vec::new();
+    let mut steam_total = 0u32;
+    let mut steam_available = false;
+    if want_steam {
+        if let Some(app_id) = steam_app_id {
+            if let Ok(client) = state.steam_workshop_client() {
+                if client.has_api_key() {
+                    let page_num = ((offset / count.max(1)) as u32) + 1;
+                    let opts = crate::steam_workshop::SteamWorkshopQueryOpts {
+                        app_id,
+                        query: query.clone(),
+                        sort: sort.unwrap_or_else(|| "endorsements".into()),
+                        tags_include: Vec::new(),
+                        tags_exclude: Vec::new(),
+                        collections_only: true,
+                        page: page_num,
+                        num_per_page: count as u32,
+                    };
+                    match client.query_files(&opts).await {
+                        Ok(page) => {
+                            steam_available = true;
+                            steam_total = page.total;
+                            steam_hits = page
+                                .items
+                                .into_iter()
+                                .map(collection_hit_from_steam)
+                                .collect();
+                        }
+                        Err(e) => log::warn!("Steam Workshop collection search failed: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    let items = interleave_collection_hits(vec![nexus_hits, ts_hits, steam_hits]);
+    let total_count = nexus_total
+        .saturating_add(ts_total)
+        .saturating_add(steam_total);
     let has_more = !items.is_empty()
-        && ((offset + count) < nexus_total as usize || (offset + count) < ts_total as usize);
+        && ((offset + count) < nexus_total as usize
+            || (offset + count) < ts_total as usize
+            || (offset + count) < steam_total as usize);
 
     Ok(CollectionCatalogPage {
         items,
@@ -6732,6 +9062,7 @@ pub async fn search_collection_catalog(
         has_more,
         nexus_available,
         thunderstore_available,
+        steam_available,
     })
 }
 
@@ -8811,6 +11142,14 @@ enum PosterLookup {
         game_id: u32,
         mod_id: u64,
     },
+    Raftmodding {
+        id: String,
+        slug: String,
+    },
+    Steam {
+        id: String,
+        published_file_id: u64,
+    },
 }
 
 fn poster_lookup(staged: &StagedMod) -> Option<PosterLookup> {
@@ -8861,6 +11200,25 @@ fn poster_lookup(staged: &StagedMod) -> Option<PosterLookup> {
             },
             _ => PosterLookup::Empty(staged.id.clone()),
         },
+        ModSource::Steam => match staged.steam_published_file_id.filter(|&id| id > 0) {
+            Some(published_file_id) => PosterLookup::Steam {
+                id: staged.id.clone(),
+                published_file_id,
+            },
+            None => PosterLookup::Empty(staged.id.clone()),
+        },
+        ModSource::Raftmodding => match staged
+            .raftmodding_mod_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(slug) => PosterLookup::Raftmodding {
+                id: staged.id.clone(),
+                slug: slug.to_string(),
+            },
+            None => PosterLookup::Empty(staged.id.clone()),
+        },
     })
 }
 
@@ -8880,6 +11238,8 @@ pub async fn fill_staged_pictures(
     let mut nexus = Vec::new();
     let mut thunderstore: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut modio = Vec::new();
+    let mut raftmodding = Vec::new();
+    let mut steam = Vec::new();
     for staged in &order.mods {
         match poster_lookup(staged) {
             Some(PosterLookup::Empty(id)) => {
@@ -8906,7 +11266,49 @@ pub async fn fill_staged_pictures(
             }) => {
                 modio.push((id, game_id, mod_id));
             }
+            Some(PosterLookup::Raftmodding { id, slug }) => {
+                raftmodding.push((id, slug));
+            }
+            Some(PosterLookup::Steam {
+                id,
+                published_file_id,
+            }) => {
+                steam.push((id, published_file_id));
+            }
             None => {}
+        }
+    }
+
+    if !steam.is_empty() {
+        if let Ok(client) = state.steam_workshop_client() {
+            let pub_ids: Vec<u64> = steam.iter().map(|(_, pub_id)| *pub_id).collect();
+            match client.get_published_file_details(&pub_ids).await {
+                Ok(details) => {
+                    let by_pub: HashMap<u64, Option<String>> = details
+                        .into_iter()
+                        .map(|d| (d.published_file_id, d.preview_url))
+                        .collect();
+                    for (id, pub_id) in steam {
+                        let pic = by_pub.get(&pub_id).cloned().flatten();
+                        updates.insert(id, catalog_picture(pic));
+                    }
+                }
+                Err(e) => {
+                    log::warn!("staged poster lookup failed for steam workshop: {e}");
+                }
+            }
+        }
+    }
+
+    if !raftmodding.is_empty() {
+        if let Ok(all_mods) = get_raftmodding_mods_cached(&state).await {
+            for (id, slug) in raftmodding {
+                let pic = all_mods
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(&slug))
+                    .and_then(|m| m.picture_url());
+                updates.insert(id, catalog_picture(pic));
+            }
         }
     }
 
@@ -9112,6 +11514,8 @@ async fn detect_update_for_staged(
                 nexus_file_id: Some(candidate.file_id),
                 ts_version: None,
                 modio_file_id: None,
+                steam_time_updated: None,
+                raftmodding_version_id: None,
                 file_name: candidate.file_name.clone(),
             })
         }
@@ -9142,6 +11546,8 @@ async fn detect_update_for_staged(
                 nexus_file_id: None,
                 ts_version: Some(latest),
                 modio_file_id: None,
+                steam_time_updated: None,
+                raftmodding_version_id: None,
                 file_name: mods::pick_staged_file_name(&staged.name, None, archive_name.as_deref()),
             })
         }
@@ -9172,7 +11578,73 @@ async fn detect_update_for_staged(
                 nexus_file_id: None,
                 ts_version: None,
                 modio_file_id: Some(primary),
+                steam_time_updated: None,
+                raftmodding_version_id: None,
                 file_name,
+            })
+        }
+        ModSource::Steam => {
+            let pub_id = staged.steam_published_file_id?;
+            let client = state.steam_workshop_client().ok()?;
+            let detail = client
+                .get_published_file_details(&[pub_id])
+                .await
+                .ok()?
+                .into_iter()
+                .next()?;
+            let current_ts = staged.steam_time_updated.unwrap_or(0);
+            if detail.time_updated == 0 || detail.time_updated <= current_ts {
+                return None;
+            }
+            Some(StagedModUpdate {
+                staged_id: staged.id.clone(),
+                available_version: crate::steam_workshop::format_timestamp_version(
+                    detail.time_updated,
+                ),
+                source: ModSource::Steam,
+                nexus_file_id: None,
+                ts_version: None,
+                modio_file_id: None,
+                steam_time_updated: Some(detail.time_updated),
+                raftmodding_version_id: None,
+                file_name: None,
+            })
+        }
+        ModSource::Raftmodding => {
+            let slug = staged
+                .raftmodding_mod_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let all_mods = get_raftmodding_mods_cached(state).await.ok()?;
+            let remote = all_mods.iter().find(|m| m.id.eq_ignore_ascii_case(slug))?;
+            let latest = remote.latest_version()?;
+            if staged.raftmodding_version_id == Some(latest.id) {
+                return None;
+            }
+            if staged
+                .version
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| v.eq_ignore_ascii_case(latest.version.trim()))
+            {
+                return None;
+            }
+            let fname = raftmodding::filename_from_download_url(
+                &latest.download_url,
+                &remote.id,
+                &latest.version,
+            );
+            Some(StagedModUpdate {
+                staged_id: staged.id.clone(),
+                available_version: Some(latest.version.clone()),
+                source: ModSource::Raftmodding,
+                nexus_file_id: None,
+                ts_version: None,
+                modio_file_id: None,
+                steam_time_updated: None,
+                raftmodding_version_id: Some(latest.id),
+                file_name: Some(fname),
             })
         }
     }
@@ -9394,6 +11866,58 @@ pub async fn update_staged_mod(
             if let Some(game) = game_opt {
                 if maybe_auto_save_collections(&paths, &game).unwrap_or(false) {
                     p2p.trigger_local_activity_sync();
+                }
+            }
+            Ok(updated)
+        }
+        ModSource::Steam => {
+            let app_id = staged
+                .steam_app_id
+                .ok_or_else(|| "Missing Steam Workshop App ID".to_string())?;
+            let pub_id = staged
+                .steam_published_file_id
+                .ok_or_else(|| "Missing Steam Workshop PublishedFileId".to_string())?;
+            let paths = state.paths.clone();
+            let p2p = state.p2p.clone();
+            let game_opt = managed_game(&state, &game_id).ok();
+            let updated = download_single_steam_workshop_item(
+                &app,
+                &*state,
+                &game_id,
+                app_id,
+                pub_id,
+                &staged.name,
+                None,
+                None,
+            )
+            .await?;
+            if let Some(game) = game_opt {
+                if maybe_auto_save_collections(&paths, &game).unwrap_or(false) {
+                    p2p.trigger_local_activity_sync();
+                }
+            }
+            Ok(updated)
+        }
+        ModSource::Raftmodding => {
+            let slug = staged
+                .raftmodding_mod_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing RaftModding mod slug".to_string())?;
+            let updated = download_raftmodding_mod_inner(
+                Some(&app),
+                &state,
+                &game_id,
+                &slug,
+                update.raftmodding_version_id,
+                Some(&staged.name),
+                update.available_version.as_deref(),
+                None,
+            )
+            .await?;
+            if let Ok(game) = managed_game(&state, &game_id) {
+                if maybe_auto_save_collections(&state.paths, &game).unwrap_or(false) {
+                    state.p2p.trigger_local_activity_sync();
                 }
             }
             Ok(updated)
@@ -9634,6 +12158,9 @@ fn enrich_report_with_share_manifest(
                         modio_game_id: None,
                         modio_mod_id: None,
                         modio_file_id: None,
+                        steam_app_id: None,
+                        steam_published_file_id: None,
+                        raftmodding_mod_id: None,
                         version: entry.version.clone(),
                         file_name: None,
                     });
@@ -9683,6 +12210,9 @@ fn enrich_report_with_share_manifest(
                         modio_game_id: None,
                         modio_mod_id: None,
                         modio_file_id: None,
+                        steam_app_id: None,
+                        steam_published_file_id: None,
+                        raftmodding_mod_id: None,
                         version: entry.version.clone(),
                         file_name: None,
                     });
@@ -9728,6 +12258,93 @@ fn enrich_report_with_share_manifest(
                         modio_game_id: Some(game_id),
                         modio_mod_id: Some(mod_id),
                         modio_file_id: entry.file_id,
+                        steam_app_id: None,
+                        steam_published_file_id: None,
+                        raftmodding_mod_id: None,
+                        version: entry.version.clone(),
+                        file_name: None,
+                    });
+                }
+            }
+            share::ShareModSource::Steam => {
+                let (Some(app_id), Some(pub_id)) = (entry.game_id, entry.mod_id) else {
+                    continue;
+                };
+                if mods::find_steam_mod(order, app_id, pub_id).is_some() {
+                    continue;
+                }
+                let id = mods::steam_identity_id(app_id, pub_id);
+                let label = entry
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Steam Workshop {pub_id}"));
+                if let Some(issue) = report
+                    .issues
+                    .iter_mut()
+                    .find(|i| i.mod_id == id && i.issue == mods::CollectionModIssueKind::MissingFromLoadOrder)
+                {
+                    issue.name = label;
+                    issue.source = ModSource::Steam;
+                    issue.can_retry = true;
+                    issue.steam_app_id = Some(app_id);
+                    issue.steam_published_file_id = Some(pub_id);
+                    issue.version = entry.version.clone();
+                } else if existing_issue_ids.insert(id.clone()) {
+                    report.checked_count += 1;
+                    report.issues.push(mods::CollectionModIssue {
+                        mod_id: id,
+                        name: label,
+                        source: ModSource::Steam,
+                        issue: mods::CollectionModIssueKind::MissingFromManifest,
+                        can_retry: true,
+                        domain: String::new(),
+                        nexus_mod_id: 0,
+                        nexus_file_id: 0,
+                        ts_namespace: None,
+                        ts_name: None,
+                        modio_game_id: None,
+                        modio_mod_id: None,
+                        modio_file_id: None,
+                        steam_app_id: Some(app_id),
+                        steam_published_file_id: Some(pub_id),
+                        raftmodding_mod_id: None,
+                        version: entry.version.clone(),
+                        file_name: None,
+                    });
+                }
+            }
+            share::ShareModSource::Raftmodding => {
+                let Some(slug) = entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if mods::find_raftmodding_mod(order, slug).is_some() {
+                    continue;
+                }
+                let id = mods::raftmodding_identity_id(slug);
+                let label = entry
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| format!("RaftModding {slug}"));
+                if existing_issue_ids.insert(id.clone()) {
+                    report.checked_count += 1;
+                    report.issues.push(mods::CollectionModIssue {
+                        mod_id: id,
+                        name: label,
+                        source: ModSource::Raftmodding,
+                        issue: mods::CollectionModIssueKind::MissingFromManifest,
+                        can_retry: true,
+                        domain: String::new(),
+                        nexus_mod_id: 0,
+                        nexus_file_id: 0,
+                        ts_namespace: None,
+                        ts_name: None,
+                        modio_game_id: None,
+                        modio_mod_id: None,
+                        modio_file_id: None,
+                        steam_app_id: None,
+                        steam_published_file_id: None,
+                        raftmodding_mod_id: Some(slug.to_string()),
                         version: entry.version.clone(),
                         file_name: None,
                     });
@@ -9824,6 +12441,9 @@ pub async fn check_collection_integrity(
                                     modio_game_id: None,
                                     modio_mod_id: None,
                                     modio_file_id: None,
+                                    steam_app_id: None,
+                                    steam_published_file_id: None,
+                                    raftmodding_mod_id: None,
                                     version: file.version,
                                     file_name: Some(file.file_name),
                                 });
@@ -9873,10 +12493,64 @@ pub async fn check_collection_integrity(
                                         modio_game_id: None,
                                         modio_mod_id: None,
                                         modio_file_id: None,
+                                        steam_app_id: None,
+                                        steam_published_file_id: None,
+                                        raftmodding_mod_id: None,
                                         version: dep
                                             .versions
                                             .first()
                                             .map(|v| v.version_number.clone()),
+                                        file_name: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CollectionSource::Steam => {
+                if let (Some(app_id), Some(col_id)) =
+                    (collection.steam_app_id, collection.steam_collection_id)
+                {
+                    if let Ok(client) = state.steam_workshop_client() {
+                        if let Ok(detail) = client.get_collection_full(col_id).await {
+                            let mut existing_ids: HashSet<String> =
+                                report.issues.iter().map(|i| i.mod_id.clone()).collect();
+                            for item in detail.items {
+                                let item_app_id = if item.app_id > 0 {
+                                    item.app_id
+                                } else {
+                                    app_id
+                                };
+                                if mods::find_steam_mod(&order, item_app_id, item.published_file_id)
+                                    .is_some()
+                                {
+                                    continue;
+                                }
+                                let mod_id =
+                                    mods::steam_identity_id(item_app_id, item.published_file_id);
+                                if existing_ids.insert(mod_id.clone()) {
+                                    report.checked_count += 1;
+                                    report.issues.push(mods::CollectionModIssue {
+                                        mod_id,
+                                        name: item.title,
+                                        source: ModSource::Steam,
+                                        issue: mods::CollectionModIssueKind::MissingFromManifest,
+                                        can_retry: true,
+                                        domain: String::new(),
+                                        nexus_mod_id: 0,
+                                        nexus_file_id: 0,
+                                        ts_namespace: None,
+                                        ts_name: None,
+                                        modio_game_id: None,
+                                        modio_mod_id: None,
+                                        modio_file_id: None,
+                                        steam_app_id: Some(item_app_id),
+                                        steam_published_file_id: Some(item.published_file_id),
+                                        raftmodding_mod_id: None,
+                                        version: crate::steam_workshop::format_timestamp_version(
+                                            item.time_updated,
+                                        ),
                                         file_name: None,
                                     });
                                 }
@@ -9905,6 +12579,12 @@ pub struct RetryCollectionModTarget {
     pub modio_game_id: Option<u32>,
     pub modio_mod_id: Option<u64>,
     pub modio_file_id: Option<u64>,
+    #[serde(default)]
+    pub steam_app_id: Option<u32>,
+    #[serde(default)]
+    pub steam_published_file_id: Option<u64>,
+    #[serde(default)]
+    pub raftmodding_mod_id: Option<String>,
     pub version: Option<String>,
     pub file_name: Option<String>,
 }
@@ -10069,6 +12749,77 @@ pub async fn retry_collection_mods(
                     target.modio_file_id,
                     &target.name,
                     target.version.clone(),
+                )
+                .await
+                {
+                    Ok(staged) => {
+                        recovered_ids.push(staged.id);
+                        retried += 1;
+                    }
+                    Err(e) => failed.push(RetryCollectionModFailure {
+                        mod_id: target.mod_id,
+                        name: target.name,
+                        error: e,
+                    }),
+                }
+            }
+            ModSource::Steam => {
+                let (Some(app_id), Some(pub_id)) =
+                    (target.steam_app_id, target.steam_published_file_id)
+                else {
+                    failed.push(RetryCollectionModFailure {
+                        mod_id: target.mod_id,
+                        name: target.name,
+                        error: "Missing Steam Workshop metadata.".into(),
+                    });
+                    continue;
+                };
+                match download_single_steam_workshop_item(
+                    &app,
+                    &*state,
+                    &game_id,
+                    app_id,
+                    pub_id,
+                    &target.name,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(staged) => {
+                        recovered_ids.push(staged.id);
+                        retried += 1;
+                    }
+                    Err(e) => failed.push(RetryCollectionModFailure {
+                        mod_id: target.mod_id,
+                        name: target.name,
+                        error: e,
+                    }),
+                }
+            }
+            ModSource::Raftmodding => {
+                let Some(slug) = target
+                    .raftmodding_mod_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    failed.push(RetryCollectionModFailure {
+                        mod_id: target.mod_id,
+                        name: target.name,
+                        error: "Missing RaftModding metadata.".into(),
+                    });
+                    continue;
+                };
+                match download_raftmodding_mod_inner(
+                    Some(&app),
+                    &*state,
+                    &game_id,
+                    slug,
+                    None,
+                    Some(&target.name),
+                    target.version.as_deref(),
+                    None,
                 )
                 .await
                 {
@@ -10432,6 +13183,32 @@ fn share_manifest_to_incoming_specs(
                     modio_game_id: gid,
                     modio_mod_id: mid,
                     file_id: entry.file_id,
+                    name: share::mod_label(entry),
+                    version: entry.version.clone(),
+                });
+            }
+            ShareModSource::Steam => {
+                let app_id = entry.game_id.or(game.steam_workshop_app_id).unwrap_or(0);
+                let pub_id = entry.mod_id.unwrap_or(0);
+                if app_id == 0 || pub_id == 0 {
+                    continue;
+                }
+                specs.push(IncomingModSpec::Steam {
+                    app_id,
+                    published_file_id: pub_id,
+                    time_updated: entry.file_id,
+                    name: share::mod_label(entry),
+                    version: entry.version.clone(),
+                });
+            }
+            ShareModSource::Raftmodding => {
+                let Some(slug) = entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                specs.push(IncomingModSpec::Raftmodding {
+                    mod_slug: slug.to_string(),
+                    version_id: entry.file_id,
                     name: share::mod_label(entry),
                     version: entry.version.clone(),
                 });
@@ -10958,6 +13735,60 @@ async fn import_share_code_inner(
                         let _ = app.emit("downloads-changed", ());
                         warnings.push(format!("{label}: {msg}"));
                     }
+                }
+            }
+            ShareModSource::Steam => {
+                let label = share::mod_label(entry);
+                let app_id = entry
+                    .game_id
+                    .or(game.steam_workshop_app_id)
+                    .filter(|&id| id > 0)
+                    .ok_or_else(|| {
+                        "Share includes Steam Workshop mods but this game has no Steam App ID set."
+                            .to_string()
+                    })?;
+                let pub_id = entry
+                    .mod_id
+                    .filter(|&id| id > 0)
+                    .ok_or_else(|| "Steam Workshop entry missing PublishedFileId".to_string())?;
+                match download_single_steam_workshop_item(
+                    &app,
+                    &*state,
+                    &game_id,
+                    app_id,
+                    pub_id,
+                    &label,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(staged) => member_ids.push(staged.id),
+                    Err(e) => warnings.push(format!("{label}: {e}")),
+                }
+            }
+            ShareModSource::Raftmodding => {
+                let label = share::mod_label(entry);
+                let slug = entry
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "RaftModding entry missing mod slug".to_string())?;
+                match download_raftmodding_mod_inner(
+                    Some(&app),
+                    &*state,
+                    &game_id,
+                    slug,
+                    entry.file_id,
+                    Some(&label),
+                    entry.version.as_deref(),
+                    None,
+                )
+                .await
+                {
+                    Ok(staged) => member_ids.push(staged.id),
+                    Err(e) => warnings.push(format!("{label}: {e}")),
                 }
             }
         }
@@ -12279,6 +15110,8 @@ pub async fn launch_modded(
 
     let steam_app_id = match &target {
         crate::launch::LaunchTarget::Steam { app_id } => Some(app_id.clone()),
+        #[cfg(target_os = "linux")]
+        crate::launch::LaunchTarget::ProtonExecutable { app_id, .. } => Some(app_id.clone()),
         _ => crate::tools::executables::steam_app_id_from_install(&game.install_path),
     };
 
@@ -12336,7 +15169,13 @@ pub async fn launch_modded(
             }
             crate::launch::LaunchTarget::Executable { .. }
             | crate::launch::LaunchTarget::Me3 { .. } => {}
+            #[cfg(target_os = "linux")]
+            crate::launch::LaunchTarget::ProtonExecutable { .. } => {}
         }
+    }
+
+    if game.plugin_id.eq_ignore_ascii_case("raft") {
+        games::rml_tools::clear_rml_bypass(Path::new(&game.install_path));
     }
 
     let direct_pid = match crate::launch::launch_target(
@@ -12427,6 +15266,10 @@ pub async fn launch_unmodded(
         crate::launch::LaunchTarget::Steam { app_id } => Some(app_id.clone()),
         _ => None,
     };
+    if game.plugin_id.eq_ignore_ascii_case("raft") {
+        games::rml_tools::set_rml_bypass(Path::new(&game.install_path));
+    }
+
     let empty_env = HashMap::new();
     let direct_pid =
         crate::launch::launch_target(&app, &target, &empty_env, None, None)
@@ -12687,12 +15530,30 @@ fn build_launch_preview_and_composed(
     } else {
         None
     };
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut auto_wrappers: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if !has_custom_exe
+            && game.plugin_id.eq_ignore_ascii_case("raft")
+            && games::rml_tools::rml_launcher_path(Path::new(&game.install_path)).is_some()
+        {
+            if let Ok(shim) = games::rml_tools::ensure_linux_shim(Path::new(&game.install_path)) {
+                auto_env_vars.push(config::LaunchEnvVar {
+                    name: "WINEDLLOVERRIDES".to_string(),
+                    value: "winhttp=n,b".to_string(),
+                });
+                auto_wrappers.push(games::rml_tools::format_shim_token(&shim));
+            }
+        }
+    }
 
     let composed = crate::launch_options::compose_launch_command(
         &crate::launch_options::LaunchComposeInput {
             source: game.launch_command_source,
             launcher_options: launcher_options.as_deref(),
             auto_env_vars: &auto_env_vars,
+            auto_wrappers: &auto_wrappers,
             global: global_opts,
             use_global: game.use_global_launch_options,
             custom_env_vars: &custom_env_vars,
@@ -12991,7 +15852,10 @@ pub fn resume_download(
             .ok_or_else(|| "Download job not found".to_string())?;
         let source = match job.source.as_ref() {
             Some(
-                DownloadResumeSource::Thunderstore { .. } | DownloadResumeSource::Modio { .. },
+                DownloadResumeSource::Thunderstore { .. }
+                | DownloadResumeSource::Modio { .. }
+                | DownloadResumeSource::Steam { .. }
+                | DownloadResumeSource::Raftmodding { .. },
             ) => {
                 return Err("Cannot resume this download — use Restart instead.".into());
             }
@@ -13095,7 +15959,10 @@ pub fn resume_download(
                 .await;
                 (res, label_clone, game_id_clone, replaced)
             }
-            DownloadResumeSource::Thunderstore { .. } | DownloadResumeSource::Modio { .. } => (
+            DownloadResumeSource::Thunderstore { .. }
+            | DownloadResumeSource::Modio { .. }
+            | DownloadResumeSource::Steam { .. }
+            | DownloadResumeSource::Raftmodding { .. } => (
                 Err("Cannot resume this download — use Restart instead.".into()),
                 String::new(),
                 String::new(),
@@ -13512,6 +16379,49 @@ pub fn restart_download(
                 .await;
                 (res, label_clone, game_id_clone, false)
             }
+            DownloadResumeSource::Steam {
+                game_id,
+                app_id,
+                published_file_id,
+                name,
+            } => {
+                let label_clone = name.clone();
+                let game_id_clone = game_id.clone();
+                let res = download_single_steam_workshop_item(
+                    &app_bg,
+                    &*state,
+                    &game_id,
+                    app_id,
+                    published_file_id,
+                    &name,
+                    None,
+                    None,
+                )
+                .await;
+                (res, label_clone, game_id_clone, false)
+            }
+            DownloadResumeSource::Raftmodding {
+                game_id,
+                mod_slug,
+                version_id,
+                version,
+                name,
+            } => {
+                let label_clone = name.clone();
+                let game_id_clone = game_id.clone();
+                let res = download_raftmodding_mod_inner(
+                    Some(&app_bg),
+                    &*state,
+                    &game_id,
+                    &mod_slug,
+                    version_id,
+                    Some(&name),
+                    version.as_deref(),
+                    Some(queued_id.clone()),
+                )
+                .await;
+                (res, label_clone, game_id_clone, false)
+            }
         };
 
         emit_download_outcome(&app_bg, &queued_id, &result.1, &result.2, result.3, result.0).await;
@@ -13757,13 +16667,13 @@ mod catalog_filter_tests {
 
     #[test]
     fn no_sources_uses_generic_message() {
-        let msg = catalog_source_unavailable_error("all", false, false, false, false);
+        let msg = catalog_source_unavailable_error("all", false, false, false, false, false, false);
         assert!(msg.contains("No catalog sources configured"), "{msg}");
     }
 
     #[test]
     fn filter_mismatch_mentions_configured_source() {
-        let msg = catalog_source_unavailable_error("modio", true, false, false, false);
+        let msg = catalog_source_unavailable_error("modio", true, false, false, false, false, false);
         assert!(msg.contains("mod.io filter"), "{msg}");
         assert!(msg.contains("Nexus"), "{msg}");
         assert!(!msg.contains("No catalog sources configured"), "{msg}");
@@ -13771,13 +16681,13 @@ mod catalog_filter_tests {
 
     #[test]
     fn collections_no_sources() {
-        let msg = catalog_source_unavailable_error("all", false, false, false, true);
+        let msg = catalog_source_unavailable_error("all", false, false, false, false, false, true);
         assert!(msg.contains("Collections require"), "{msg}");
     }
 
     #[test]
     fn collections_filter_mismatch() {
-        let msg = catalog_source_unavailable_error("thunderstore", true, false, false, true);
+        let msg = catalog_source_unavailable_error("thunderstore", true, false, false, false, false, true);
         assert!(msg.contains("Thunderstore filter"), "{msg}");
         assert!(msg.contains("Nexus"), "{msg}");
     }
@@ -13904,6 +16814,18 @@ fn match_manifest_entry_to_staged_exact<'a>(
             }
             mods::find_modio_file(order, gid, mid, entry.file_id, entry.version.as_deref())
         }
+        ShareModSource::Steam => {
+            let app_id = entry.game_id.unwrap_or(0);
+            let pub_id = entry.mod_id.unwrap_or(0);
+            if app_id == 0 || pub_id == 0 {
+                return None;
+            }
+            mods::find_steam_mod(order, app_id, pub_id)
+        }
+        ShareModSource::Raftmodding => {
+            let slug = entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            mods::find_raftmodding_mod(order, slug)
+        }
     }
 }
 
@@ -13921,6 +16843,8 @@ fn is_valid_manifest_entry(
             entry.game_id.or(fallback_modio_game_id).unwrap_or(0) > 0
                 && entry.mod_id.unwrap_or(0) > 0
         }
+        ShareModSource::Steam => entry.game_id.unwrap_or(0) > 0 && entry.mod_id.unwrap_or(0) > 0,
+        ShareModSource::Raftmodding => entry.name.as_deref().is_some_and(|s| !s.trim().is_empty()),
     }
 }
 
@@ -15089,6 +18013,8 @@ mod recent_download_restart_meta_tests {
             project_name: None,
             thunderstore_community: None,
             modio_game_id: None,
+            steam_workshop_app_id: None,
+            raftmodding_enabled: false,
             tool_overrides: None,
             game_version: Some("1.6.1170".into()),
             ignored_requirements: Vec::new(),

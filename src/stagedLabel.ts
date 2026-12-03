@@ -29,7 +29,11 @@ export function stagedModSourceLine(mod: StagedMod): string {
       ? `Thunderstore · ${mod.ts_namespace ?? "?"}-${mod.ts_name ?? "?"}`
       : mod.source === "modio"
         ? `mod.io · game ${mod.modio_game_id ?? "?"} · mod ${mod.modio_mod_id ?? "?"} · file ${mod.modio_file_id ?? "?"}`
-        : `#${mod.nexus_mod_id} · file ${mod.nexus_file_id}`;
+        : mod.source === "steam"
+          ? `Steam Workshop · #${mod.steam_published_file_id ?? "?"}`
+          : mod.source === "raftmodding"
+            ? `RaftModding · ${mod.raftmodding_mod_id ?? "?"}`
+            : `#${mod.nexus_mod_id} · file ${mod.nexus_file_id}`;
   const file = distinctFileName(mod.name, mod.file_name);
   if (file) {
     return mod.version ? `${file} · v${mod.version}` : file;

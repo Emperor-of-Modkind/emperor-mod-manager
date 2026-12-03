@@ -22,6 +22,7 @@ import {
   faXmark,
 } from "@fortawesome/free-solid-svg-icons";
 import { api } from "./api";
+import { configuredCatalogMarks } from "./catalogSources";
 import { FomodConfigureBanner } from "./FomodDialog";
 import { FriendAvatar } from "./FriendAvatar";
 import { MediaCard } from "./MediaCard";
@@ -48,7 +49,7 @@ import type {
   StagedModUpdate,
   SystemPalette,
 } from "./types";
-import appLogo from "./assets/app-logo.png";
+import appLogo from "./assets/app-logo.svg";
 
 type MobileTab =
   | "library"
@@ -961,6 +962,7 @@ export default function MobileApp({ appInfo }: MobileAppProps) {
                         imageSrc={cover}
                         active={activeGame?.id === g.id}
                         badge={activeGame?.id === g.id ? "Active" : null}
+                        coverMarks={configuredCatalogMarks(g)}
                         meta={
                           <span className="muted">
                             {enabledCount}/{count} mods enabled

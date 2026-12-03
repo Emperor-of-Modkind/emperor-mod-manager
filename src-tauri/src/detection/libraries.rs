@@ -1,12 +1,12 @@
 //! Uninstalled game library discovery across Steam, Heroic (Epic / GOG / Amazon),
 //! the Epic Games Launcher, and Lutris.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ManagedGame;
+use crate::config::{LibraryGameOverride, ManagedGame};
 use crate::games::{match_plugin, GamePluginInfo};
 
 use super::reconcile::games_match;
@@ -100,6 +100,32 @@ pub struct LibraryGame {
     pub platforms: Vec<String>,
     pub can_cli_install: bool,
     pub metadata: LibraryGameMeta,
+    #[serde(default)]
+    pub playtime_minutes: Option<u32>,
+    #[serde(default)]
+    pub last_played: Option<i64>,
+    #[serde(default)]
+    pub release_year: Option<u16>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub steam_deck: Option<String>,
+    #[serde(default)]
+    pub review_percentage: Option<u8>,
+    #[serde(default)]
+    pub collections: Vec<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub store_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +135,8 @@ pub struct LibrarySection {
     pub total_owned: usize,
     pub games: Vec<LibraryGame>,
     pub warning: Option<String>,
+    #[serde(default)]
+    pub free_disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -164,6 +192,41 @@ pub(crate) fn finish_library_game(
         platforms,
         can_cli_install,
         metadata,
+        playtime_minutes: None,
+        last_played: None,
+        release_year: None,
+        genres: Vec::new(),
+        features: Vec::new(),
+        steam_deck: None,
+        review_percentage: None,
+        collections: Vec::new(),
+        is_favorite: false,
+        is_hidden: false,
+        developer: None,
+        description: None,
+        store_url: None,
+    }
+}
+
+/// Apply Emperor-side user favorite/hidden overrides on top of launcher-imported flags.
+pub fn apply_user_overrides(
+    sections: &mut [LibrarySection],
+    overrides: &HashMap<String, LibraryGameOverride>,
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    for sec in sections.iter_mut() {
+        for game in sec.games.iter_mut() {
+            if let Some(ov) = overrides.get(&game.id) {
+                if let Some(fav) = ov.favorite {
+                    game.is_favorite = fav;
+                }
+                if let Some(hid) = ov.hidden {
+                    game.is_hidden = hid;
+                }
+            }
+        }
     }
 }
 
@@ -323,6 +386,7 @@ mod tests {
             total_owned: 3,
             games: vec![indie, installed, skyrim],
             warning: None,
+            free_disk_bytes: None,
         };
         let detected = vec![finish_detected(
             "Cyberpunk 2077".into(),
@@ -338,5 +402,42 @@ mod tests {
             "The Elder Scrolls V: Skyrim Special Edition"
         );
         assert_eq!(result.games[1].title, "AAA Unrelated Indie");
+    }
+
+    #[test]
+    fn apply_user_overrides_updates_favorite_and_hidden() {
+        let mut game = finish_library_game(
+            LibrarySource::Steam,
+            "489830".into(),
+            "Skyrim".into(),
+            None,
+            None,
+            None,
+            vec!["windows".into()],
+            false,
+            LibraryGameMeta::default(),
+        );
+        game.is_favorite = true;
+        game.is_hidden = false;
+        let id = game.id.clone();
+        let mut sections = vec![LibrarySection {
+            source: LibrarySource::Steam,
+            label: "Steam".into(),
+            total_owned: 1,
+            games: vec![game],
+            warning: None,
+            free_disk_bytes: None,
+        }];
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            id,
+            LibraryGameOverride {
+                favorite: Some(false),
+                hidden: Some(true),
+            },
+        );
+        apply_user_overrides(&mut sections, &overrides);
+        assert!(!sections[0].games[0].is_favorite);
+        assert!(sections[0].games[0].is_hidden);
     }
 }
