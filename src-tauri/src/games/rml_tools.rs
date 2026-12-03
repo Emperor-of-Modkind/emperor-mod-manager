@@ -20,11 +20,18 @@ const RML_HOMEPAGE: &str = "https://www.raftmodding.com/download";
 const STATE_FILE: &str = ".emperor-rml.json";
 
 const RML_SHIM_SCRIPT: &str = r#"#!/bin/sh
-# Emperor RML shim: redirect Steam/Proton's Raft.exe target to RMLLauncher.exe
+# Emperor RML shim:
+# - Once winhttp.dll is present, run Raft.exe directly (preserving native Wayland).
+# - Otherwise, run RMLLauncher.exe over XWayland so it can initialize RML.
 RML_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 RML_EXE="$RML_DIR/RMLLauncher.exe"
-if [ ! -f "$RML_EXE" ] || [ -f "$RML_DIR/.emperor-rml-bypass" ]; then
+if [ ! -f "$RML_EXE" ] || [ -f "$RML_DIR/.emperor-rml-bypass" ] || [ -f "$RML_DIR/winhttp.dll" ]; then
     exec "$@"
+fi
+# RMLLauncher.exe renders a blank grey window under native Wine Wayland; force XWayland.
+export PROTON_ENABLE_WAYLAND=0
+if [ -n "${DISPLAY:-}" ]; then
+    unset WAYLAND_DISPLAY
 fi
 n=$#
 i=0
@@ -77,6 +84,12 @@ pub fn rml_launcher_path(install_path: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Whether RML's `winhttp.dll` proxy hook is already installed in `install_path`,
+/// allowing `Raft.exe` to launch directly (including under native Wayland).
+pub fn rml_hook_ready(install_path: &Path) -> bool {
+    install_path.join("winhttp.dll").is_file()
 }
 
 #[cfg(target_os = "linux")]
@@ -540,6 +553,14 @@ pub async fn install_tool(
     }
 
     fs::create_dir_all(install_path)?;
+    let prev_state = load_state(install_path);
+    if prev_state.version.as_deref() != Some(version.as_str()) {
+        // Force a one-time RMLLauncher.exe run on next launch so RML refreshes its DLLs.
+        let winhttp = install_path.join("winhttp.dll");
+        if winhttp.is_file() {
+            let _ = fs::remove_file(&winhttp);
+        }
+    }
     let target = install_path.join("RMLLauncher.exe");
     fs::write(&target, &bytes).with_context(|| format!("write {}", target.display()))?;
 
@@ -761,6 +782,19 @@ mod tests {
         );
         assert!(stdout.contains("--flag"));
 
+        // Shim forces XWayland (PROTON_ENABLE_WAYLAND=0 and unsets WAYLAND_DISPLAY when DISPLAY is set).
+        let env_out = Command::new(&shim)
+            .env("PROTON_ENABLE_WAYLAND", "1")
+            .env("DISPLAY", ":0")
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s|%s' \"$PROTON_ENABLE_WAYLAND\" \"${WAYLAND_DISPLAY:-unset}\"")
+            .output()
+            .unwrap();
+        assert!(env_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&env_out.stdout), "0|unset");
+
         // With bypass marker, Raft.exe is passed through unchanged.
         set_rml_bypass(install.path());
         let out_bypass = Command::new(&shim)
@@ -776,6 +810,25 @@ mod tests {
             "expected Raft.exe when bypassed, got: {stdout_bypass}"
         );
         clear_rml_bypass(install.path());
+
+        // Once winhttp.dll is present, Raft.exe runs directly with native Wayland preserved.
+        fs::write(install.path().join("winhttp.dll"), b"MZ").unwrap();
+        let wayland_out = Command::new(&shim)
+            .env("PROTON_ENABLE_WAYLAND", "1")
+            .env("DISPLAY", ":0")
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s|%s|%s' \"$PROTON_ENABLE_WAYLAND\" \"$WAYLAND_DISPLAY\" \"$1\"")
+            .arg("--")
+            .arg(&raft_exe)
+            .output()
+            .unwrap();
+        assert!(wayland_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&wayland_out.stdout),
+            format!("1|wayland-0|{}", raft_exe.display())
+        );
     }
 
     #[test]

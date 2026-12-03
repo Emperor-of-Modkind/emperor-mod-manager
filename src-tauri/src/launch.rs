@@ -110,6 +110,7 @@ pub enum LaunchTarget {
         steam_client_path: PathBuf,
         app_id: String,
         cwd: PathBuf,
+        force_xwayland: bool,
     },
 }
 
@@ -148,17 +149,26 @@ pub fn resolve_modded_launch_target(paths: &Paths, game: &ManagedGame) -> Result
         #[cfg(target_os = "linux")]
         if game.plugin_id.eq_ignore_ascii_case("raft") {
             let install = Path::new(&game.install_path);
-            if let Some(rml_exe) = games::rml_tools::rml_launcher_path(install) {
+            let raft_exe = install.join("Raft.exe");
+            let rml_exe = games::rml_tools::rml_launcher_path(install);
+            let hook_ready = games::rml_tools::rml_hook_ready(install);
+            let target_exe = if hook_ready && raft_exe.is_file() {
+                Some((raft_exe, false))
+            } else {
+                rml_exe.map(|p| (p, true))
+            };
+            if let Some((exe, force_xwayland)) = target_exe {
                 let app_id = steam_app_id_from_install(&game.install_path)
                     .unwrap_or_else(|| games::rml_tools::RAFT_STEAM_APP_ID.to_string());
                 if let Some(rt) = games::rml_tools::resolve_proton_runtime(install, &app_id) {
                     return Ok(LaunchTarget::ProtonExecutable {
                         proton: rt.proton,
-                        exe: rml_exe,
+                        exe,
                         compat_data_path: rt.compat_data_path,
                         steam_client_path: rt.steam_client_path,
                         app_id,
                         cwd: install.to_path_buf(),
+                        force_xwayland,
                     });
                 }
             }
@@ -352,6 +362,7 @@ pub fn launch_target(
             steam_client_path,
             app_id,
             cwd,
+            force_xwayland,
         } => {
             let mut argv: Vec<String> = Vec::new();
             let mut program = proton.as_os_str().to_os_string();
@@ -397,10 +408,21 @@ pub fn launch_target(
             {
                 merged_env.insert("WINEDLLOVERRIDES".to_string(), "winhttp=n,b".to_string());
             }
-            let child = Command::new(&program)
-                .args(&argv)
-                .current_dir(cwd)
-                .envs(&merged_env)
+            // Force XWayland only for .NET/WinForms launchers like RMLLauncher.exe: native
+            // winewayland.drv (PROTON_ENABLE_WAYLAND=1) renders a blank grey window.
+            // When launching Raft.exe directly (force_xwayland == false), preserve user's
+            // Wayland settings (e.g. PROTON_ENABLE_WAYLAND=1).
+            let mut cmd = Command::new(&program);
+            if *force_xwayland {
+                merged_env.retain(|k, _| !k.eq_ignore_ascii_case("PROTON_ENABLE_WAYLAND"));
+                merged_env.insert("PROTON_ENABLE_WAYLAND".to_string(), "0".to_string());
+                merged_env.retain(|k, _| !k.eq_ignore_ascii_case("WAYLAND_DISPLAY"));
+                if std::env::var_os("DISPLAY").is_some() {
+                    cmd.env_remove("WAYLAND_DISPLAY");
+                }
+            }
+            cmd.args(&argv).current_dir(cwd).envs(&merged_env);
+            let child = cmd
                 .spawn()
                 .with_context(|| {
                     format!(
